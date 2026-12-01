@@ -416,6 +416,100 @@ impl GitRepo {
     }
 
     pub fn push(&self, remote: &str, branch: &str) -> Result<()> {
+        self.send_to_remote(remote, branch)?;
+        let tidied = self
+            .limit_pack_memory()
+            .and_then(|()| self.mark_pushed_objects_as_promised(remote));
+        if let Err(error) = tidied {
+            log::warn!("Pushed, but failed to tidy the sync repository's packs: {error:#}");
+        }
+        Ok(())
+    }
+
+    fn limit_pack_memory(&self) -> Result<()> {
+        const PACK_MEMORY_BUDGET_MB: usize = 4096;
+        const PACK_FIXED_MEMORY_MB: usize = 1024;
+
+        let is_configured = self.git_succeeds(&["config", "--get", "pack.windowMemory"]);
+        if is_configured {
+            return Ok(());
+        }
+        let threads = std::thread::available_parallelism().map_or(1, usize::from);
+        let window_memory_mb = ((PACK_MEMORY_BUDGET_MB - PACK_FIXED_MEMORY_MB) / threads).max(1);
+        self.run_git_ok(&[
+            "config",
+            "pack.windowMemory",
+            &format!("{window_memory_mb}m"),
+        ])
+    }
+
+    // @invariant In a partial clone, pushed objects must sit in .promisor packs: every fetch
+    // otherwise copies the full snapshot they reach into a new pack (git index-pack --promisor).
+    fn mark_pushed_objects_as_promised(&self, remote: &str) -> Result<()> {
+        let promisor_setting = self
+            .run_git(&["config", "--get", &format!("remote.{remote}.promisor")])
+            .unwrap_or_default();
+        let is_partial_clone = promisor_setting == "true";
+        if !is_partial_clone {
+            return Ok(());
+        }
+
+        self.run_git_ok(&["repack", "-d", "-q"])?;
+        let pack_directory =
+            self.workdir
+                .join(self.run_git(&["rev-parse", "--git-path", "objects/pack"])?);
+        let entries = std::fs::read_dir(&pack_directory)
+            .with_context(|| format!("Failed to list '{}'", pack_directory.display()))?;
+        for entry in entries {
+            let pack = entry?.path();
+            let is_pack = pack.extension() == Some("pack".as_ref());
+            if !is_pack {
+                continue;
+            }
+            let holds_expiring_objects = pack.with_extension("mtimes").exists();
+            if holds_expiring_objects {
+                continue;
+            }
+            let marker = pack.with_extension("promisor");
+            let is_marked = marker.exists();
+            if !is_marked {
+                std::fs::write(&marker, "")
+                    .with_context(|| format!("Failed to write '{}'", marker.display()))?;
+            }
+        }
+
+        self.compact_duplicated_objects()
+    }
+
+    fn compact_duplicated_objects(&self) -> Result<()> {
+        const DUPLICATION_FACTOR: usize = 2;
+
+        let counts = self.run_git(&["count-objects", "-v"])?;
+        let packed_objects: usize = counts
+            .lines()
+            .find_map(|line| line.strip_prefix("in-pack: "))
+            .and_then(|count| count.parse().ok())
+            .context("git count-objects printed no in-pack count")?;
+        let listing = self.run_git(&[
+            "cat-file",
+            "--batch-all-objects",
+            "--batch-check",
+            "--unordered",
+        ])?;
+        let distinct_objects = listing.lines().count();
+
+        let mostly_duplicates = packed_objects > distinct_objects * DUPLICATION_FACTOR;
+        if !mostly_duplicates {
+            return Ok(());
+        }
+        log::info!(
+            "The sync repository stores {packed_objects} packed objects for {distinct_objects} \
+             distinct ones; repacking it once"
+        );
+        self.run_git_ok(&["repack", "-a", "-d", "-q"])
+    }
+
+    fn send_to_remote(&self, remote: &str, branch: &str) -> Result<()> {
         self.run_git_with_progress(&["push", remote, branch])
             .with_context(|| {
                 format!(
@@ -963,6 +1057,147 @@ mod tests {
             .unwrap();
         let remote_head = String::from_utf8_lossy(&remote_rev_parse.stdout);
         assert_eq!(remote_head.trim(), local_head);
+    }
+
+    const SNAPSHOT_FILES: usize = 20;
+
+    fn partial_clone_machines() -> (TempDir, GitRepo, PathBuf, GitRepo, PathBuf, String) {
+        let root = TempDir::new().unwrap();
+        let origin = root.path().join("origin.git");
+        git_in(
+            root.path(),
+            &["init", "--quiet", "--bare", origin.to_str().unwrap()],
+        );
+        git_in(&origin, &["config", "uploadpack.allowFilter", "true"]);
+        git_in(
+            &origin,
+            &["config", "uploadpack.allowAnySHA1InWant", "true"],
+        );
+
+        let seed = root.path().join("seed");
+        let seeding = GitRepo::init(&seed).unwrap();
+        for index in 0..SNAPSHOT_FILES {
+            std::fs::write(
+                seed.join(format!("session-{index}.jsonl")),
+                format!("{index}\n"),
+            )
+            .unwrap();
+        }
+        seeding.stage_all().unwrap();
+        seeding.commit("seed").unwrap();
+        seeding
+            .add_remote("origin", origin.to_str().unwrap())
+            .unwrap();
+        let branch = seeding.current_branch().unwrap();
+        seeding.push("origin", &branch).unwrap();
+
+        let url = format!("file://{}", origin.display());
+        let [(first, first_dir), (second, second_dir)] = ["first", "second"].map(|name| {
+            let workdir = root.path().join(name);
+            let machine = GitRepo::clone(&url, &workdir).unwrap();
+            git_in(&workdir, &["config", "user.name", name]);
+            git_in(&workdir, &["config", "user.email", "machine@local"]);
+            git_in(&workdir, &["config", "gc.auto", "0"]);
+            (machine, workdir)
+        });
+        (root, first, first_dir, second, second_dir, branch)
+    }
+
+    fn sync_round(
+        round: usize,
+        (first, first_dir): (&GitRepo, &Path),
+        (second, second_dir): (&GitRepo, &Path),
+        branch: &str,
+        push_first: &dyn Fn(),
+    ) {
+        commit_file(first, first_dir, &format!("first-{round}.jsonl"), "first\n");
+        push_first();
+        second.pull("origin", branch, &stop_at_conflicts).unwrap();
+        commit_file(
+            second,
+            second_dir,
+            &format!("second-{round}.jsonl"),
+            "second\n",
+        );
+        second.push("origin", branch).unwrap();
+        first.pull("origin", branch, &stop_at_conflicts).unwrap();
+    }
+
+    fn count_duplicated_objects(dir: &Path) -> usize {
+        let pack_directory = dir.join(".git/objects/pack");
+        let mut packed_objects = 0;
+        for entry in std::fs::read_dir(pack_directory).unwrap() {
+            let path = entry.unwrap().path();
+            let is_index = path.extension() == Some("idx".as_ref());
+            if !is_index {
+                continue;
+            }
+            let index = std::fs::File::open(&path).unwrap();
+            let listing = Command::new("git")
+                .args(["show-index"])
+                .current_dir(dir)
+                .stdin(index)
+                .output()
+                .unwrap();
+            packed_objects += String::from_utf8_lossy(&listing.stdout).lines().count();
+        }
+        let distinct = Command::new("git")
+            .args([
+                "cat-file",
+                "--batch-all-objects",
+                "--batch-check",
+                "--unordered",
+            ])
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        let distinct_objects = String::from_utf8_lossy(&distinct.stdout).lines().count();
+        packed_objects.saturating_sub(distinct_objects)
+    }
+
+    #[test]
+    fn a_partial_clone_does_not_store_a_snapshot_copy_on_every_pull() {
+        let (_root, first, first_dir, second, second_dir, branch) = partial_clone_machines();
+
+        for round in 0..3 {
+            sync_round(
+                round,
+                (&first, &first_dir),
+                (&second, &second_dir),
+                &branch,
+                &|| first.push("origin", &branch).unwrap(),
+            );
+        }
+
+        let duplicated = count_duplicated_objects(&first_dir);
+        assert!(
+            duplicated < SNAPSHOT_FILES,
+            "{duplicated} objects are stored twice; pulls copied whole snapshots"
+        );
+    }
+
+    #[test]
+    fn a_push_compacts_a_partial_clone_that_older_pulls_filled_with_copies() {
+        let (_root, first, first_dir, second, second_dir, branch) = partial_clone_machines();
+        for round in 0..4 {
+            sync_round(
+                round,
+                (&first, &first_dir),
+                (&second, &second_dir),
+                &branch,
+                &|| git_in(&first_dir, &["push", "--quiet", "origin", &branch]),
+            );
+        }
+        let duplicated_before = count_duplicated_objects(&first_dir);
+        assert!(
+            duplicated_before >= 2 * SNAPSHOT_FILES,
+            "setup made {duplicated_before}"
+        );
+
+        commit_file(&first, &first_dir, "after.jsonl", "after\n");
+        first.push("origin", &branch).unwrap();
+
+        assert_eq!(count_duplicated_objects(&first_dir), 0);
     }
 
     #[test]
