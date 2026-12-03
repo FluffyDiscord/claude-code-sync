@@ -461,3 +461,21 @@ fn smart_merge_takes_each_message_of_a_union_merged_remote_once() {
         format!("{local}{third}")
     );
 }
+
+#[test]
+fn smart_merge_keeps_every_local_line_of_a_repeated_uuid() {
+    let first = raw_line("1", None, "00:00:00");
+    let second = raw_line("2", Some("1"), "00:01:00");
+    let second_reattached = raw_line("2", Some("other"), "00:01:00");
+    let third = raw_line("3", Some("2"), "00:02:00");
+    let local = format!("{first}{second}{second_reattached}");
+    let remote = format!("{first}{second}{third}");
+    let pair = raw_pair(&local, &remote);
+
+    smart_merge(&pair);
+
+    assert_eq!(
+        fs::read_to_string(&pair.local_file).unwrap(),
+        format!("{local}{third}")
+    );
+}

@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::borrow::Cow;
@@ -57,10 +57,16 @@ impl Deref for TranscriptLine {
 }
 
 pub trait JsonLine {
+    fn entry(&self) -> &ConversationEntry;
+
     fn json_line(&self) -> Result<Cow<'_, str>>;
 }
 
 impl JsonLine for ConversationEntry {
+    fn entry(&self) -> &ConversationEntry {
+        self
+    }
+
     fn json_line(&self) -> Result<Cow<'_, str>> {
         let json = serde_json::to_string(self).context("Failed to serialize conversation entry")?;
         Ok(Cow::Owned(json))
@@ -68,8 +74,37 @@ impl JsonLine for ConversationEntry {
 }
 
 impl JsonLine for TranscriptLine {
+    fn entry(&self) -> &ConversationEntry {
+        &self.entry
+    }
+
     fn json_line(&self) -> Result<Cow<'_, str>> {
         Ok(Cow::Borrowed(&self.raw))
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct MessageCounter {
+    seen_uuids: HashSet<String>,
+    count: usize,
+}
+
+impl MessageCounter {
+    pub(crate) fn add(&mut self, entry: &ConversationEntry) {
+        if !is_message(entry) {
+            return;
+        }
+        let is_first_sighting = entry
+            .uuid
+            .as_ref()
+            .is_none_or(|uuid| self.seen_uuids.insert(uuid.clone()));
+        if is_first_sighting {
+            self.count += 1;
+        }
+    }
+
+    pub(crate) fn count(&self) -> usize {
+        self.count
     }
 }
 
@@ -92,7 +127,7 @@ impl ConversationSession {
         let path = path.as_ref();
         let mut entry_session_id = None;
         let mut latest_timestamp: Option<String> = None;
-        let mut message_count = 0;
+        let mut messages = MessageCounter::default();
         let mut first_cwd: Option<String> = None;
         let mut hasher = ContentHasher::new();
 
@@ -112,9 +147,7 @@ impl ConversationSession {
                 }
             }
 
-            if is_message(&entry) {
-                message_count += 1;
-            }
+            messages.add(&entry);
 
             if first_cwd.is_none() {
                 first_cwd.clone_from(&entry.cwd);
@@ -147,7 +180,7 @@ impl ConversationSession {
             session_id,
             file_path: path.to_path_buf(),
             latest_timestamp,
-            message_count,
+            message_count: messages.count(),
             content_hash: hasher.finish(),
             project_name,
             summarized_bytes,
@@ -155,15 +188,10 @@ impl ConversationSession {
     }
 
     pub fn load_entries(&self) -> Result<Vec<TranscriptLine>> {
-        let mut entries = Vec::new();
-        for_each_entry(&self.file_path, |entry, raw| {
-            entries.push(TranscriptLine {
-                entry,
-                raw: raw.to_string(),
-            });
-            Ok(())
-        })?;
-        Ok(entries)
+        let path = &self.file_path;
+        let file =
+            File::open(path).with_context(|| format!("Failed to open file: {}", path.display()))?;
+        collect_lines(BufReader::new(file), path)
     }
 
     pub fn copy_to<P: AsRef<Path>>(&self, path: P) -> Result<()> {
@@ -316,15 +344,20 @@ fn hash_entry(entry: &ConversationEntry, hasher: &mut ContentHasher) {
     }
 }
 
-fn for_each_entry<F>(path: &Path, mut visit: F) -> Result<u64>
+fn for_each_entry<F>(path: &Path, visit: F) -> Result<u64>
 where
     F: FnMut(ConversationEntry, &str) -> Result<()>,
 {
-    let mut seen_uuids: HashSet<String> = HashSet::new();
     let file =
         File::open(path).with_context(|| format!("Failed to open file: {}", path.display()))?;
-    let mut reader = BufReader::new(file);
+    for_each_entry_in(BufReader::new(file), path, visit)
+}
 
+fn for_each_entry_in<R, F>(mut reader: R, path: &Path, mut visit: F) -> Result<u64>
+where
+    R: BufRead,
+    F: FnMut(ConversationEntry, &str) -> Result<()>,
+{
     let mut line = String::new();
     let mut line_num = 0;
     let mut read_bytes = 0u64;
@@ -356,31 +389,25 @@ where
             )
         })?;
 
-        let is_repeated_uuid = entry
-            .uuid
-            .as_ref()
-            .is_some_and(|uuid| !seen_uuids.insert(uuid.clone()));
-        if !is_repeated_uuid {
-            let raw = line.strip_suffix('\n').unwrap_or(&line);
-            visit(entry, raw)?;
-        }
+        let raw = line.strip_suffix('\n').unwrap_or(&line);
+        visit(entry, raw)?;
         parsed_bytes = read_bytes;
     }
 
     Ok(parsed_bytes)
 }
 
+const MAX_WRITE_ATTEMPTS: usize = 5;
+
 pub fn write_entries_to_file<P: AsRef<Path>, L: JsonLine>(path: P, entries: &[L]) -> Result<()> {
-    let path = path.as_ref();
+    write_entries_with(path.as_ref(), entries, || {})
+}
 
-    let lines = entries
-        .iter()
-        .map(JsonLine::json_line)
-        .collect::<Result<Vec<_>>>()?;
-    if file_holds_lines(path, &lines) {
-        return Ok(());
-    }
-
+fn write_entries_with<L: JsonLine>(
+    path: &Path,
+    entries: &[L],
+    mut before_replace: impl FnMut(),
+) -> Result<()> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -388,36 +415,67 @@ pub fn write_entries_to_file<P: AsRef<Path>, L: JsonLine>(path: P, entries: &[L]
     std::fs::create_dir_all(parent)
         .with_context(|| format!("Failed to create directory: {}", parent.display()))?;
 
-    let mut content = String::new();
-    for line in &lines {
-        content.push_str(line);
-        content.push('\n');
+    for _ in 0..MAX_WRITE_ATTEMPTS {
+        let mut content = read_if_present(path)?;
+        let held_len = content.len();
+        let held_lines = collect_lines(&content[..], path)?;
+        let appended = crate::merge::lines_to_append(&held_lines, entries)?;
+        if appended.is_empty() {
+            return Ok(());
+        }
+
+        let ends_mid_line = content.last().is_some_and(|byte| *byte != b'\n');
+        if ends_mid_line {
+            content.push(b'\n');
+        }
+        for line in appended {
+            content.extend_from_slice(line.json_line()?.as_bytes());
+            content.push(b'\n');
+        }
+
+        let mut staged = tempfile::NamedTempFile::new_in(parent)
+            .with_context(|| format!("Failed to create a temp file in {}", parent.display()))?;
+        staged
+            .write_all(&content)
+            .with_context(|| format!("Failed to write a temp file for {}", path.display()))?;
+        if let Ok(existing) = std::fs::metadata(path) {
+            std::fs::set_permissions(staged.path(), existing.permissions())?;
+        }
+
+        before_replace();
+        let current = read_if_present(path)?;
+        if current[..] == content[..held_len] {
+            staged
+                .persist(path)
+                .with_context(|| format!("Failed to replace {}", path.display()))?;
+            return Ok(());
+        }
     }
 
-    let mut staged = tempfile::NamedTempFile::new_in(parent)
-        .with_context(|| format!("Failed to create a temp file in {}", parent.display()))?;
-    staged
-        .write_all(content.as_bytes())
-        .with_context(|| format!("Failed to write a temp file for {}", path.display()))?;
-    if let Ok(existing) = std::fs::metadata(path) {
-        std::fs::set_permissions(staged.path(), existing.permissions())?;
-    }
-    staged
-        .persist(path)
-        .with_context(|| format!("Failed to replace {}", path.display()))?;
-
-    Ok(())
+    Err(anyhow!(
+        "{} kept changing while it was being merged, so it was left as it is",
+        path.display()
+    ))
 }
 
-fn file_holds_lines(path: &Path, lines: &[Cow<'_, str>]) -> bool {
-    let mut held_count = 0;
-    let mut all_match = true;
-    let read = for_each_entry(path, |_, raw| {
-        all_match = all_match && lines.get(held_count).is_some_and(|line| line == raw);
-        held_count += 1;
+fn read_if_present(path: &Path) -> Result<Vec<u8>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error).with_context(|| format!("Failed to read {}", path.display())),
+    }
+}
+
+fn collect_lines<R: BufRead>(reader: R, path: &Path) -> Result<Vec<TranscriptLine>> {
+    let mut lines = Vec::new();
+    for_each_entry_in(reader, path, |entry, raw| {
+        lines.push(TranscriptLine {
+            entry,
+            raw: raw.to_string(),
+        });
         Ok(())
-    });
-    read.is_ok() && all_match && held_count == lines.len()
+    })?;
+    Ok(lines)
 }
 
 #[cfg(test)]
@@ -726,6 +784,67 @@ mod tests {
         let (_second_dir, second) = session_from_line(r#"{"type":"user","uuid":"2","cwd":"/a"}"#);
 
         assert_ne!(first.content_hash(), second.content_hash());
+    }
+
+    fn user_line(uuid: &str) -> String {
+        format!("{{\"parentUuid\":null,\"type\":\"user\",\"uuid\":\"{uuid}\"}}\n")
+    }
+
+    fn lines_of(text: &str) -> Vec<TranscriptLine> {
+        collect_lines(text.as_bytes(), Path::new("test.jsonl")).unwrap()
+    }
+
+    fn append_to(path: &Path, line: &str) {
+        let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        file.write_all(line.as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn a_line_appended_while_merging_is_kept() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let path = temp_dir.path().join("live.jsonl");
+        let held = format!("{}{}", user_line("1"), user_line("2"));
+        std::fs::write(&path, &held).unwrap();
+        let merged = lines_of(&format!("{held}{}", user_line("3")));
+
+        let mut attempts = 0;
+        write_entries_with(&path, &merged, || {
+            attempts += 1;
+            if attempts == 1 {
+                append_to(&path, &user_line("4"));
+            }
+        })
+        .unwrap();
+
+        assert_eq!(attempts, 2);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{held}{}{}", user_line("4"), user_line("3"))
+        );
+    }
+
+    #[test]
+    fn a_transcript_that_keeps_changing_is_left_as_it_is() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let path = temp_dir.path().join("busy.jsonl");
+        std::fs::write(&path, user_line("1")).unwrap();
+        let merged = lines_of(&format!("{}{}", user_line("1"), user_line("2")));
+
+        let mut appended = String::new();
+        let mut attempts = 0;
+        let result = write_entries_with(&path, &merged, || {
+            attempts += 1;
+            let line = user_line(&format!("live-{attempts}"));
+            append_to(&path, &line);
+            appended.push_str(&line);
+        });
+
+        assert!(result.is_err());
+        assert_eq!(attempts, MAX_WRITE_ATTEMPTS);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{}{appended}", user_line("1"))
+        );
     }
 
     #[test]

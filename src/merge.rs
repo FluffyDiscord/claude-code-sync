@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Context, Result};
 use std::collections::{HashMap, HashSet};
 
-use crate::parser::{ConversationSession, TranscriptLine};
+use crate::parser::{ConversationSession, JsonLine, MessageCounter, TranscriptLine};
 
 #[derive(Debug)]
 pub struct MergeResult {
@@ -27,26 +27,59 @@ pub struct SmartMerger<'a> {
 }
 
 fn count_messages(entries: &[TranscriptLine]) -> usize {
-    entries
-        .iter()
-        .filter(|entry| crate::parser::is_message(entry))
-        .count()
+    let mut messages = MessageCounter::default();
+    for entry in entries {
+        messages.add(entry);
+    }
+    messages.count()
 }
 
 fn count_branches(entries: &[TranscriptLine]) -> usize {
-    let mut child_counts: HashMap<&str, usize> = HashMap::new();
-    let parents = entries
-        .iter()
-        .filter(|entry| entry.uuid.is_some())
-        .filter_map(|entry| entry.parent_uuid.as_deref());
-    for parent in parents {
-        *child_counts.entry(parent).or_default() += 1;
+    let mut children_by_parent: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for entry in entries {
+        if let (Some(uuid), Some(parent)) = (entry.uuid.as_deref(), entry.parent_uuid.as_deref()) {
+            children_by_parent.entry(parent).or_default().insert(uuid);
+        }
     }
-    child_counts.values().filter(|count| **count > 1).count()
+    children_by_parent
+        .values()
+        .filter(|children| children.len() > 1)
+        .count()
 }
 
-fn identity_of_untracked(line: &TranscriptLine) -> Result<String> {
-    serde_json::to_string(&line.entry).context("Failed to serialize conversation entry")
+fn identity_of_untracked<L: JsonLine>(line: &L) -> Result<String> {
+    serde_json::to_string(line.entry()).context("Failed to serialize conversation entry")
+}
+
+pub(crate) fn lines_to_append<'a, L: JsonLine>(
+    local: &'a [TranscriptLine],
+    remote: &'a [L],
+) -> Result<Vec<&'a L>> {
+    let mut known_uuids: HashSet<&str> = HashSet::new();
+    let mut known_untracked: HashSet<String> = HashSet::new();
+    for line in local {
+        match line.uuid.as_deref() {
+            Some(uuid) => {
+                known_uuids.insert(uuid);
+            }
+            None => {
+                known_untracked.insert(identity_of_untracked(line)?);
+            }
+        }
+    }
+
+    let mut appended = Vec::new();
+    for line in remote {
+        let is_new = match line.entry().uuid.as_deref() {
+            Some(uuid) => known_uuids.insert(uuid),
+            None => known_untracked.insert(identity_of_untracked(line)?),
+        };
+        if is_new {
+            appended.push(line);
+        }
+    }
+
+    Ok(appended)
 }
 
 impl<'a> SmartMerger<'a> {
@@ -55,29 +88,12 @@ impl<'a> SmartMerger<'a> {
     }
 
     pub fn merge(&self) -> Result<MergeResult> {
-        let mut known_uuids: HashSet<&str> = HashSet::new();
-        let mut known_untracked: HashSet<String> = HashSet::new();
-        for line in self.local {
-            match line.uuid.as_deref() {
-                Some(uuid) => {
-                    known_uuids.insert(uuid);
-                }
-                None => {
-                    known_untracked.insert(identity_of_untracked(line)?);
-                }
-            }
-        }
-
         let mut merged_entries = self.local.to_vec();
-        for line in self.remote {
-            let is_new = match line.uuid.as_deref() {
-                Some(uuid) => known_uuids.insert(uuid),
-                None => known_untracked.insert(identity_of_untracked(line)?),
-            };
-            if is_new {
-                merged_entries.push(line.clone());
-            }
-        }
+        merged_entries.extend(
+            lines_to_append(self.local, self.remote)?
+                .into_iter()
+                .cloned(),
+        );
 
         let stats = MergeStats {
             local_messages: count_messages(self.local),
