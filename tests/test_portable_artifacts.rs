@@ -4,11 +4,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use claude_code_sync::artifacts::engine::{
-    apply_pull, plan_pull, push_artifacts, record_synced_hashes, ArtifactChange, ArtifactChangeKind,
+    apply_pull, plan_pull, record_synced_hashes, ArtifactChange, ArtifactChangeKind,
 };
 use claude_code_sync::artifacts::registry::{ArtifactToggles, CategoryId};
 use claude_code_sync::artifacts::tracked;
 use claude_code_sync::filter::FilterConfig;
+use common::push_artifacts;
 use tempfile::TempDir;
 
 fn all_on_filter() -> FilterConfig {

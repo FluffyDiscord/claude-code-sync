@@ -3,9 +3,10 @@ mod common;
 use std::fs;
 use std::path::Path;
 
-use claude_code_sync::artifacts::engine::{ensure_ignore_files, push_artifacts};
+use claude_code_sync::artifacts::engine::ensure_ignore_files;
 use claude_code_sync::artifacts::registry::{ArtifactToggles, CategoryId};
 use claude_code_sync::filter::FilterConfig;
+use common::push_artifacts;
 use tempfile::TempDir;
 
 fn seed_claude_dir(claude: &Path) {
