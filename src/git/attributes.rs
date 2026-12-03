@@ -12,8 +12,45 @@ const SYNC_ATTRIBUTE_RULES: &[&str] = &[
 ];
 
 pub fn ensure_sync_attributes(repo_path: &Path) -> Result<bool> {
+    let path = repo_path.join(".gitattributes");
+    let removed = remove_transcript_lfs_lines(&path)?;
     let rules: Vec<String> = SYNC_ATTRIBUTE_RULES.iter().map(|s| s.to_string()).collect();
-    ensure_lines(&repo_path.join(".gitattributes"), &rules)
+    let added = ensure_lines(&path, &rules)?;
+    Ok(removed || added)
+}
+
+fn tracks_transcripts_in_lfs(line: &str) -> bool {
+    let mut fields = line.split_whitespace();
+    let pattern = fields.next().unwrap_or_default();
+    let matches_transcripts = super::lfs::matches_transcripts(pattern);
+    matches_transcripts && fields.any(|field| field == "filter=lfs")
+}
+
+fn remove_transcript_lfs_lines(path: &Path) -> Result<bool> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    let content =
+        fs::read_to_string(path).with_context(|| format!("Failed to read {}", path.display()))?;
+    let kept: Vec<&str> = content
+        .lines()
+        .filter(|line| !tracks_transcripts_in_lfs(line))
+        .collect();
+    let removed_count = content.lines().count() - kept.len();
+    if removed_count == 0 {
+        return Ok(false);
+    }
+    log::warn!(
+        "Removed {removed_count} Git LFS rule(s) for transcripts from {}; transcripts merge \
+         line by line instead",
+        path.display()
+    );
+    let mut rewritten = kept.join("\n");
+    if !rewritten.is_empty() {
+        rewritten.push('\n');
+    }
+    fs::write(path, rewritten).with_context(|| format!("Failed to write {}", path.display()))?;
+    Ok(true)
 }
 
 pub fn ensure_lines(path: &Path, lines: &[String]) -> Result<bool> {
@@ -78,6 +115,26 @@ mod tests {
 
         let written = fs::read_to_string(&attributes).unwrap();
         assert!(written.starts_with("*.png filter=lfs"));
+        assert!(written.contains("*.jsonl merge=union"));
+    }
+
+    #[test]
+    fn an_earlier_lfs_rule_for_transcripts_is_removed() {
+        let repo = TempDir::new().unwrap();
+        let attributes = repo.path().join(".gitattributes");
+        fs::write(
+            &attributes,
+            "*.jsonl merge=union\n\
+             *.jsonl filter=lfs diff=lfs merge=lfs -text\n\
+             *.png filter=lfs diff=lfs merge=lfs -text\n",
+        )
+        .unwrap();
+
+        assert!(ensure_sync_attributes(repo.path()).unwrap());
+
+        let written = fs::read_to_string(&attributes).unwrap();
+        assert!(!written.contains("*.jsonl filter=lfs"), "{written}");
+        assert!(written.contains("*.png filter=lfs diff=lfs merge=lfs -text"));
         assert!(written.contains("*.jsonl merge=union"));
     }
 }
