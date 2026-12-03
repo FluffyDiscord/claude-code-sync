@@ -2,7 +2,9 @@ use anyhow::{bail, Context, Result};
 use indicatif::ParallelProgressIterator;
 use rayon::prelude::*;
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use time::{Duration, OffsetDateTime};
 
 use crate::git::GitRepo;
@@ -30,6 +32,7 @@ pub struct PurgePlan {
     pub targets: Vec<PurgeTarget>,
     pub undated: usize,
     pub unreadable: usize,
+    pub unsynced: usize,
 }
 
 impl PurgePlan {
@@ -90,7 +93,91 @@ struct SessionCopies {
     last_activity: Option<OffsetDateTime>,
     undatable: bool,
     paths: Vec<PathBuf>,
+    local_transcripts: Vec<PathBuf>,
     bytes: u64,
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+enum EntryKey {
+    Uuid(String),
+    Content(String),
+}
+
+#[derive(Default)]
+struct CommittedTranscripts {
+    projects_dir: PathBuf,
+    by_session_path: HashMap<PathBuf, Vec<String>>,
+}
+
+impl CommittedTranscripts {
+    fn read(projects_dir: &Path) -> Self {
+        let listing = match git_output(
+            projects_dir,
+            &["ls-tree", "-r", "-z", "--name-only", "HEAD"],
+        ) {
+            Ok(listing) => listing,
+            Err(error) => {
+                log::debug!(
+                    "No committed transcripts under {}: {error:#}",
+                    projects_dir.display()
+                );
+                return Self::default();
+            }
+        };
+
+        let mut by_session_path: HashMap<PathBuf, Vec<String>> = HashMap::new();
+        let listing = String::from_utf8_lossy(&listing);
+        let committed_transcripts = listing
+            .split('\0')
+            .filter(|committed_path| committed_path.ends_with(".jsonl"));
+        for committed_path in committed_transcripts {
+            let Some(session_path) = path_inside_project(Path::new(committed_path)) else {
+                continue;
+            };
+            by_session_path
+                .entry(session_path)
+                .or_default()
+                .push(committed_path.to_string());
+        }
+
+        Self {
+            projects_dir: projects_dir.to_path_buf(),
+            by_session_path,
+        }
+    }
+
+    fn holds_all(&self, local_projects_dir: &Path, local_transcripts: &[PathBuf]) -> bool {
+        local_transcripts
+            .iter()
+            .all(|transcript| self.holds(local_projects_dir, transcript))
+    }
+
+    fn holds(&self, local_projects_dir: &Path, transcript: &Path) -> bool {
+        let session_path = transcript
+            .strip_prefix(local_projects_dir)
+            .ok()
+            .and_then(path_inside_project);
+        let Some(committed_paths) = session_path.and_then(|path| self.by_session_path.get(&path))
+        else {
+            return false;
+        };
+        let Some(local_entries) = std::fs::read(transcript)
+            .ok()
+            .and_then(|bytes| entry_keys(&bytes))
+        else {
+            return false;
+        };
+
+        committed_paths.iter().any(|committed_path| {
+            let revision = format!("HEAD:./{committed_path}");
+            let committed = git_output(&self.projects_dir, &["cat-file", "--filters", &revision]);
+            let Ok(committed) = committed else {
+                return false;
+            };
+            let committed_entries = readable_entry_keys(&committed);
+            local_entries.is_subset(&committed_entries)
+        })
+    }
 }
 
 pub fn plan(
@@ -114,6 +201,7 @@ pub fn plan(
 
     let cache = SummaryCache::load();
     for transcripts_root in [claude_projects_dir, repo_projects_dir] {
+        let is_local = transcripts_root == claude_projects_dir;
         let transcripts = transcripts(transcripts_root);
         let progress = crate::progress::bar(transcripts.len(), "Checking transcript ages");
         let summarized: Vec<(PathBuf, Result<crate::parser::ConversationSession>)> = transcripts
@@ -145,6 +233,11 @@ pub fn plan(
             let last_activity = last_activity(&session);
 
             let copies = by_session.entry(session.session_id.clone()).or_default();
+            if is_local {
+                copies
+                    .local_transcripts
+                    .extend(paths.iter().flat_map(|path| jsonl_files(path)));
+            }
             copies.paths.extend(paths);
             copies.bytes += bytes;
             copies.undatable |= last_activity.is_none();
@@ -152,7 +245,7 @@ pub fn plan(
         }
     }
 
-    let now = OffsetDateTime::now_utc();
+    let mut aged_out = Vec::new();
     for (session_id, copies) in by_session {
         if copies.undatable {
             plan.undated += 1;
@@ -162,6 +255,30 @@ pub fn plan(
             continue;
         };
         if last_activity > cutoff {
+            continue;
+        }
+        aged_out.push((session_id, last_activity, copies));
+    }
+
+    let has_local_copies = aged_out
+        .iter()
+        .any(|(_, _, copies)| !copies.local_transcripts.is_empty());
+    let committed = if has_local_copies {
+        CommittedTranscripts::read(repo_projects_dir)
+    } else {
+        CommittedTranscripts::default()
+    };
+    let progress = crate::progress::bar(aged_out.len(), "Checking the sync repository holds them");
+    let backed_up: Vec<bool> = aged_out
+        .par_iter()
+        .progress_with(progress)
+        .map(|(_, _, copies)| committed.holds_all(claude_projects_dir, &copies.local_transcripts))
+        .collect();
+
+    let now = OffsetDateTime::now_utc();
+    for ((session_id, last_activity, copies), is_backed_up) in aged_out.into_iter().zip(backed_up) {
+        if !is_backed_up {
+            plan.unsynced += 1;
             continue;
         }
         plan.targets.push(PurgeTarget {
@@ -282,6 +399,64 @@ fn sidecars(transcript: &Path) -> Vec<PathBuf> {
         }
     }
     found
+}
+
+fn jsonl_files(path: &Path) -> Vec<PathBuf> {
+    walkdir::WalkDir::new(path)
+        .follow_links(false)
+        .into_iter()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_type().is_file())
+        .map(|entry| entry.into_path())
+        .filter(|file| file.extension().and_then(|e| e.to_str()) == Some("jsonl"))
+        .collect()
+}
+
+fn path_inside_project(path: &Path) -> Option<PathBuf> {
+    let inside_project: PathBuf = path.components().skip(1).collect();
+    let is_inside_project = !inside_project.as_os_str().is_empty();
+    is_inside_project.then_some(inside_project)
+}
+
+fn entry_key(line: &str) -> Option<EntryKey> {
+    let entry: Value = serde_json::from_str(line).ok()?;
+    let key = match entry.get("uuid").and_then(Value::as_str) {
+        Some(uuid) => EntryKey::Uuid(uuid.to_string()),
+        None => EntryKey::Content(entry.to_string()),
+    };
+    Some(key)
+}
+
+fn entry_keys(transcript: &[u8]) -> Option<HashSet<EntryKey>> {
+    String::from_utf8_lossy(transcript)
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(entry_key)
+        .collect()
+}
+
+fn readable_entry_keys(transcript: &[u8]) -> HashSet<EntryKey> {
+    String::from_utf8_lossy(transcript)
+        .lines()
+        .filter_map(entry_key)
+        .collect()
+}
+
+fn git_output(directory: &Path, arguments: &[&str]) -> Result<Vec<u8>> {
+    let output = Command::new("git")
+        .args(arguments)
+        .current_dir(directory)
+        .output()
+        .with_context(|| format!("Failed to run git in {}", directory.display()))?;
+    let succeeded = output.status.success();
+    if !succeeded {
+        bail!(
+            "git {} failed: {}",
+            arguments.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(output.stdout)
 }
 
 fn last_activity(session: &crate::parser::ConversationSession) -> Option<OffsetDateTime> {

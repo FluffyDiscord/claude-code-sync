@@ -44,6 +44,17 @@ pub fn purge_after_sync(filter: &FilterConfig, repo_root: &Path) -> Result<()> {
     if !filter.purge_after_sync {
         return Ok(());
     }
+    let repo = purge::open_sync_repo(repo_root)?;
+    let has_uncommitted_changes = repo.has_changes()?;
+    if has_uncommitted_changes {
+        println!(
+            "  {} the purge: the sync repository has uncommitted changes. \
+             The next sync purges once this push commits them.",
+            "Skipped".yellow()
+        );
+        return Ok(());
+    }
+
     let claude_dir = crate::sync::discovery::claude_home_dir()?;
     let days = purge::retention_days(&claude_dir, filter.purge_older_than_days);
     let plan = purge::plan(
@@ -54,9 +65,6 @@ pub fn purge_after_sync(filter: &FilterConfig, repo_root: &Path) -> Result<()> {
     if plan.is_empty() {
         return Ok(());
     }
-
-    let repo = purge::open_sync_repo(repo_root)?;
-    purge::ensure_nothing_uncommitted(&repo)?;
 
     println!(
         "  {} {} transcripts older than {} days...",
@@ -100,6 +108,13 @@ fn describe(plan: &PurgePlan) {
             plan.unreadable
         );
     }
+    if plan.unsynced > 0 {
+        println!(
+            "  {} {} old sessions stay: the sync repository's last commit lacks some of their entries",
+            "•".dimmed(),
+            plan.unsynced
+        );
+    }
     if plan.is_empty() {
         println!("  {} Nothing has aged out", "✓".green());
         return;
@@ -126,7 +141,8 @@ fn describe(plan: &PurgePlan) {
     }
     println!(
         "  {}",
-        "Deleted from this machine AND from the sync repository (git history keeps them)".dimmed()
+        "Deleted from this machine AND from the sync repository; its git history keeps every transcript"
+            .dimmed()
     );
 }
 
