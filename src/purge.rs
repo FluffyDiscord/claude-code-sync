@@ -3,8 +3,10 @@ use indicatif::ParallelProgressIterator;
 use rayon::prelude::*;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
+use std::thread::JoinHandle;
 use time::{Duration, OffsetDateTime};
 
 use crate::git::GitRepo;
@@ -88,12 +90,14 @@ fn claude_code_retention_days(claude_dir: &Path) -> u32 {
     configured.unwrap_or(CLAUDE_CODE_DEFAULT_RETENTION_DAYS)
 }
 
+const COMMITTED_FILES_PER_CHUNK: usize = 256;
+
 #[derive(Default)]
 struct SessionCopies {
     last_activity: Option<OffsetDateTime>,
     undatable: bool,
     paths: Vec<PathBuf>,
-    local_transcripts: Vec<PathBuf>,
+    local_files: Vec<PathBuf>,
     bytes: u64,
 }
 
@@ -103,81 +107,298 @@ enum EntryKey {
     Content(String),
 }
 
-#[derive(Default)]
-struct CommittedTranscripts {
-    projects_dir: PathBuf,
-    by_session_path: HashMap<PathBuf, Vec<String>>,
+struct CommittedFile {
+    path: String,
+    object_id: String,
 }
 
-impl CommittedTranscripts {
-    fn read(projects_dir: &Path) -> Self {
-        let listing = match git_output(
-            projects_dir,
-            &["ls-tree", "-r", "-z", "--name-only", "HEAD"],
-        ) {
-            Ok(listing) => listing,
-            Err(error) => {
-                log::debug!(
-                    "No committed transcripts under {}: {error:#}",
-                    projects_dir.display()
-                );
-                return Self::default();
-            }
-        };
+type Comparison<'a> = (&'a CommittedFile, Vec<&'a Path>);
 
-        let mut by_session_path: HashMap<PathBuf, Vec<String>> = HashMap::new();
-        let listing = String::from_utf8_lossy(&listing);
-        let committed_transcripts = listing
-            .split('\0')
-            .filter(|committed_path| committed_path.ends_with(".jsonl"));
-        for committed_path in committed_transcripts {
-            let Some(session_path) = path_inside_project(Path::new(committed_path)) else {
+#[derive(Default)]
+struct CommittedFiles {
+    projects_dir: PathBuf,
+    repo_prefix: String,
+    by_session_path: HashMap<PathBuf, Vec<CommittedFile>>,
+    changed_in_worktree: HashSet<String>,
+}
+
+impl CommittedFiles {
+    fn read(projects_dir: &Path) -> Self {
+        Self::try_read(projects_dir).unwrap_or_else(|error| {
+            log::debug!(
+                "No committed files under {}: {error:#}",
+                projects_dir.display()
+            );
+            Self::default()
+        })
+    }
+
+    fn try_read(projects_dir: &Path) -> Result<Self> {
+        let prefix = git_output(projects_dir, &["rev-parse", "--show-prefix"])?;
+        let repo_prefix = String::from_utf8_lossy(&prefix).trim_end().to_string();
+        let listing = git_output(projects_dir, &["ls-tree", "-r", "-z", "HEAD"])?;
+        let changes = git_output(
+            projects_dir,
+            &[
+                "diff",
+                "--no-renames",
+                "--name-only",
+                "-z",
+                "--relative",
+                "HEAD",
+                "--",
+                ".",
+            ],
+        )?;
+
+        let mut by_session_path: HashMap<PathBuf, Vec<CommittedFile>> = HashMap::new();
+        for record in String::from_utf8_lossy(&listing).split('\0') {
+            let Some(committed_file) = committed_blob(record) else {
+                continue;
+            };
+            let Some(session_path) = path_inside_project(Path::new(&committed_file.path)) else {
                 continue;
             };
             by_session_path
                 .entry(session_path)
                 .or_default()
-                .push(committed_path.to_string());
+                .push(committed_file);
         }
+        let changed_in_worktree = String::from_utf8_lossy(&changes)
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(str::to_string)
+            .collect();
 
-        Self {
+        Ok(Self {
             projects_dir: projects_dir.to_path_buf(),
+            repo_prefix,
             by_session_path,
-        }
-    }
-
-    fn holds_all(&self, local_projects_dir: &Path, local_transcripts: &[PathBuf]) -> bool {
-        local_transcripts
-            .iter()
-            .all(|transcript| self.holds(local_projects_dir, transcript))
-    }
-
-    fn holds(&self, local_projects_dir: &Path, transcript: &Path) -> bool {
-        let session_path = transcript
-            .strip_prefix(local_projects_dir)
-            .ok()
-            .and_then(path_inside_project);
-        let Some(committed_paths) = session_path.and_then(|path| self.by_session_path.get(&path))
-        else {
-            return false;
-        };
-        let Some(local_entries) = std::fs::read(transcript)
-            .ok()
-            .and_then(|bytes| entry_keys(&bytes))
-        else {
-            return false;
-        };
-
-        committed_paths.iter().any(|committed_path| {
-            let revision = format!("HEAD:./{committed_path}");
-            let committed = git_output(&self.projects_dir, &["cat-file", "--filters", &revision]);
-            let Ok(committed) = committed else {
-                return false;
-            };
-            let committed_entries = readable_entry_keys(&committed);
-            local_entries.is_subset(&committed_entries)
+            changed_in_worktree,
         })
     }
+
+    fn held_local_files(
+        &self,
+        local_projects_dir: &Path,
+        local_files: &[&PathBuf],
+    ) -> HashSet<PathBuf> {
+        let mut comparisons: HashMap<&str, Comparison> = HashMap::new();
+        for local_file in local_files {
+            for committed_file in self.candidates(local_projects_dir, local_file) {
+                comparisons
+                    .entry(committed_file.path.as_str())
+                    .or_insert_with(|| (committed_file, Vec::new()))
+                    .1
+                    .push(local_file.as_path());
+            }
+        }
+        let (in_worktree, in_history): (Vec<Comparison>, Vec<Comparison>) = comparisons
+            .into_values()
+            .partition(|(committed_file, _)| self.is_unchanged_in_worktree(committed_file));
+
+        let progress = crate::progress::bar(
+            in_worktree.len() + in_history.len(),
+            "Checking the sync repository holds them",
+        );
+        let mut held: HashSet<PathBuf> = in_worktree
+            .par_iter()
+            .inspect(|_| progress.inc(1))
+            .flat_map_iter(|(committed_file, local_files)| {
+                let content = std::fs::read(self.projects_dir.join(&committed_file.path));
+                content
+                    .map(|content| held_by(&content, local_files))
+                    .unwrap_or_default()
+            })
+            .collect();
+        held.extend(self.held_by_history(&in_history, &progress));
+        held
+    }
+
+    fn candidates(&self, local_projects_dir: &Path, local_file: &Path) -> &[CommittedFile] {
+        local_file
+            .strip_prefix(local_projects_dir)
+            .ok()
+            .and_then(path_inside_project)
+            .and_then(|session_path| self.by_session_path.get(&session_path))
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    fn is_unchanged_in_worktree(&self, committed_file: &CommittedFile) -> bool {
+        if self.changed_in_worktree.contains(&committed_file.path) {
+            return false;
+        }
+        std::fs::symlink_metadata(self.projects_dir.join(&committed_file.path))
+            .is_ok_and(|metadata| metadata.is_file())
+    }
+
+    fn held_by_history(
+        &self,
+        comparisons: &[Comparison],
+        progress: &indicatif::ProgressBar,
+    ) -> Vec<PathBuf> {
+        let readable: Vec<&Comparison> = comparisons
+            .iter()
+            .filter(|(committed_file, _)| !committed_file.path.contains('\n'))
+            .collect();
+        if readable.is_empty() {
+            return Vec::new();
+        }
+        self.fetch_missing(&readable);
+        self.read_history(&readable, progress)
+            .unwrap_or_else(|error| {
+                log::warn!("Could not read the sync repository's last commit: {error:#}");
+                Vec::new()
+            })
+    }
+
+    fn fetch_missing(&self, comparisons: &[&Comparison]) {
+        let object_ids: String = comparisons
+            .iter()
+            .map(|(committed_file, _)| format!("{}\n", committed_file.object_id))
+            .collect();
+        let listing = git_with_input(
+            &self.projects_dir,
+            &["cat-file", "--batch-check=%(objectname)"],
+            object_ids.into_bytes(),
+        );
+        let listing = match listing {
+            Ok(listing) => listing,
+            Err(error) => {
+                log::debug!("Could not list missing committed files: {error:#}");
+                return;
+            }
+        };
+        let missing: String = String::from_utf8_lossy(&listing)
+            .lines()
+            .filter_map(|line| line.strip_suffix(" missing"))
+            .map(|object_id| format!("{object_id}\n"))
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+
+        let remote = git_output(&self.projects_dir, &["config", "extensions.partialClone"])
+            .map(|name| String::from_utf8_lossy(&name).trim().to_string())
+            .unwrap_or_else(|_| "origin".to_string());
+        let fetched = git_with_input(
+            &self.projects_dir,
+            &[
+                "-c",
+                "fetch.negotiationAlgorithm=noop",
+                "fetch",
+                &remote,
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--recurse-submodules=no",
+                "--filter=blob:none",
+                "--stdin",
+            ],
+            missing.into_bytes(),
+        );
+        if let Err(error) = fetched {
+            log::warn!("Could not download the sync repository's committed files: {error:#}");
+        }
+    }
+
+    fn read_history(
+        &self,
+        comparisons: &[&Comparison],
+        progress: &indicatif::ProgressBar,
+    ) -> Result<Vec<PathBuf>> {
+        let requests: String = comparisons
+            .iter()
+            .map(|(committed_file, _)| {
+                format!(
+                    "{} {}{}\n",
+                    committed_file.object_id, self.repo_prefix, committed_file.path
+                )
+            })
+            .collect();
+        let (mut batch, writer) = spawn_git(
+            &self.projects_dir,
+            &["cat-file", "--batch", "--filters"],
+            requests.into_bytes(),
+            Stdio::null(),
+        )?;
+        let stdout = batch.stdout.take().context("git cat-file has no output")?;
+        let mut output = BufReader::new(stdout);
+
+        let mut held = Vec::new();
+        for chunk in comparisons.chunks(COMMITTED_FILES_PER_CHUNK) {
+            let contents = chunk
+                .iter()
+                .map(|_| read_batch_object(&mut output))
+                .collect::<Result<Vec<_>>>()?;
+            let chunk_held: Vec<PathBuf> = chunk
+                .par_iter()
+                .zip(contents)
+                .flat_map_iter(|((_, local_files), content)| {
+                    content
+                        .map(|content| held_by(&content, local_files))
+                        .unwrap_or_default()
+                })
+                .collect();
+            held.extend(chunk_held);
+            progress.inc(chunk.len() as u64);
+        }
+
+        batch.wait()?;
+        finish_writing(writer)?;
+        Ok(held)
+    }
+}
+
+fn committed_blob(record: &str) -> Option<CommittedFile> {
+    let (header, path) = record.split_once('\t')?;
+    let mut fields = header.split(' ');
+    let _mode = fields.next()?;
+    let is_blob = fields.next()? == "blob";
+    let object_id = fields.next()?;
+    is_blob.then(|| CommittedFile {
+        path: path.to_string(),
+        object_id: object_id.to_string(),
+    })
+}
+
+fn held_by(committed: &[u8], local_files: &[&Path]) -> Vec<PathBuf> {
+    local_files
+        .iter()
+        .filter(|local_file| holds(committed, local_file))
+        .map(|local_file| local_file.to_path_buf())
+        .collect()
+}
+
+fn holds(committed: &[u8], local_file: &Path) -> bool {
+    let Ok(local) = std::fs::read(local_file) else {
+        return false;
+    };
+    let is_transcript = local_file.extension().and_then(|e| e.to_str()) == Some("jsonl");
+    if !is_transcript {
+        return local == committed;
+    }
+    let Some(local_entries) = entry_keys(&local) else {
+        return false;
+    };
+    local_entries.is_subset(&readable_entry_keys(committed))
+}
+
+fn read_batch_object(output: &mut impl BufRead) -> Result<Option<Vec<u8>>> {
+    let mut header = String::new();
+    let header_bytes = output.read_line(&mut header)?;
+    if header_bytes == 0 {
+        bail!("git cat-file stopped before printing every committed file");
+    }
+    let fields: Vec<&str> = header.trim_end().split(' ').collect();
+    let [_, _, size] = fields[..] else {
+        return Ok(None);
+    };
+    let size: usize = size.parse()?;
+    let mut content = vec![0; size + 1];
+    output.read_exact(&mut content)?;
+    content.pop();
+    Ok(Some(content))
 }
 
 pub fn plan(
@@ -235,8 +456,8 @@ pub fn plan(
             let copies = by_session.entry(session.session_id.clone()).or_default();
             if is_local {
                 copies
-                    .local_transcripts
-                    .extend(paths.iter().flat_map(|path| jsonl_files(path)));
+                    .local_files
+                    .extend(paths.iter().flat_map(|path| files_within(path)));
             }
             copies.paths.extend(paths);
             copies.bytes += bytes;
@@ -260,23 +481,19 @@ pub fn plan(
         aged_out.push((session_id, last_activity, copies));
     }
 
-    let has_local_copies = aged_out
+    let local_files: Vec<&PathBuf> = aged_out
         .iter()
-        .any(|(_, _, copies)| !copies.local_transcripts.is_empty());
-    let committed = if has_local_copies {
-        CommittedTranscripts::read(repo_projects_dir)
-    } else {
-        CommittedTranscripts::default()
-    };
-    let progress = crate::progress::bar(aged_out.len(), "Checking the sync repository holds them");
-    let backed_up: Vec<bool> = aged_out
-        .par_iter()
-        .progress_with(progress)
-        .map(|(_, _, copies)| committed.holds_all(claude_projects_dir, &copies.local_transcripts))
+        .flat_map(|(_, _, copies)| &copies.local_files)
         .collect();
+    let held = if local_files.is_empty() {
+        HashSet::new()
+    } else {
+        CommittedFiles::read(repo_projects_dir).held_local_files(claude_projects_dir, &local_files)
+    };
 
     let now = OffsetDateTime::now_utc();
-    for ((session_id, last_activity, copies), is_backed_up) in aged_out.into_iter().zip(backed_up) {
+    for (session_id, last_activity, copies) in aged_out {
+        let is_backed_up = copies.local_files.iter().all(|file| held.contains(file));
         if !is_backed_up {
             plan.unsynced += 1;
             continue;
@@ -401,14 +618,15 @@ fn sidecars(transcript: &Path) -> Vec<PathBuf> {
     found
 }
 
-fn jsonl_files(path: &Path) -> Vec<PathBuf> {
+fn files_within(path: &Path) -> Vec<PathBuf> {
     walkdir::WalkDir::new(path)
         .follow_links(false)
         .into_iter()
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| entry.file_type().is_file())
-        .map(|entry| entry.into_path())
-        .filter(|file| file.extension().and_then(|e| e.to_str()) == Some("jsonl"))
+        .filter_map(|entry| match entry {
+            Ok(entry) if entry.file_type().is_dir() => None,
+            Ok(entry) => Some(entry.into_path()),
+            Err(error) => Some(error.path().unwrap_or(path).to_path_buf()),
+        })
         .collect()
 }
 
@@ -443,10 +661,34 @@ fn readable_entry_keys(transcript: &[u8]) -> HashSet<EntryKey> {
 }
 
 fn git_output(directory: &Path, arguments: &[&str]) -> Result<Vec<u8>> {
-    let output = Command::new("git")
+    git_with_input(directory, arguments, Vec::new())
+}
+
+fn spawn_git(
+    directory: &Path,
+    arguments: &[&str],
+    input: Vec<u8>,
+    stderr: Stdio,
+) -> Result<(Child, JoinHandle<std::io::Result<()>>)> {
+    let mut child = Command::new("git")
         .args(arguments)
         .current_dir(directory)
-        .output()
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(stderr)
+        .spawn()
+        .with_context(|| format!("Failed to run git in {}", directory.display()))?;
+    let mut stdin = child.stdin.take().context("git has no input")?;
+    let writer = std::thread::spawn(move || stdin.write_all(&input));
+    Ok((child, writer))
+}
+
+fn git_with_input(directory: &Path, arguments: &[&str], input: Vec<u8>) -> Result<Vec<u8>> {
+    let (child, writer) = spawn_git(directory, arguments, input, Stdio::piped())?;
+    let output = child
+        .wait_with_output()
         .with_context(|| format!("Failed to run git in {}", directory.display()))?;
     let succeeded = output.status.success();
     if !succeeded {
@@ -456,7 +698,15 @@ fn git_output(directory: &Path, arguments: &[&str]) -> Result<Vec<u8>> {
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
+    finish_writing(writer)?;
     Ok(output.stdout)
+}
+
+fn finish_writing(writer: JoinHandle<std::io::Result<()>>) -> Result<()> {
+    let written = writer
+        .join()
+        .map_err(|_| anyhow::anyhow!("the git input writer panicked"))?;
+    written.context("Failed to send input to git")
 }
 
 fn last_activity(session: &crate::parser::ConversationSession) -> Option<OffsetDateTime> {
