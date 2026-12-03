@@ -100,6 +100,50 @@ impl Default for FilterConfig {
 
 impl FilterConfig {
     pub fn load() -> Result<Self> {
+        let mut config = Self::load_as_written()?;
+        let has_absolute_patterns = config
+            .include_patterns
+            .iter()
+            .chain(&config.exclude_patterns)
+            .any(|pattern| is_absolute_pattern(pattern));
+        if has_absolute_patterns {
+            let projects_dir = crate::sync::discovery::claude_projects_dir()?;
+            config.relativize_patterns(&projects_dir, dirs::home_dir().as_deref())?;
+        }
+        Ok(config)
+    }
+
+    fn relativize_patterns(&mut self, projects_dir: &Path, home_dir: Option<&Path>) -> Result<()> {
+        let mut unmapped = Vec::new();
+        let patterns = self
+            .include_patterns
+            .iter_mut()
+            .chain(self.exclude_patterns.iter_mut());
+        for pattern in patterns {
+            if !is_absolute_pattern(pattern) {
+                continue;
+            }
+            match pattern_relative_to(pattern, projects_dir, home_dir) {
+                Some(relative) => *pattern = relative,
+                None => unmapped.push(pattern.clone()),
+            }
+        }
+        if unmapped.is_empty() {
+            return Ok(());
+        }
+        let config_path = Self::config_path()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|_| "config.toml".to_string());
+        bail!(
+            "Project patterns {unmapped:?} are absolute paths outside {}. Patterns now match \
+             `<project folder>/<file>` relative to that directory, so these would match nothing \
+             and stop filtering. Rewrite them in {config_path} or with \
+             `claude-code-sync config --include-projects ... --exclude-projects ...`",
+            projects_dir.display()
+        );
+    }
+
+    fn load_as_written() -> Result<Self> {
         let config_path = Self::config_path()?;
 
         if !config_path.exists() {
@@ -253,6 +297,37 @@ impl FilterConfig {
         crate::project_map::validate(&self.project_map)?;
         Ok(())
     }
+}
+
+fn is_absolute_pattern(pattern: &str) -> bool {
+    pattern.starts_with('/') || pattern.starts_with('~') || Path::new(pattern).is_absolute()
+}
+
+fn pattern_relative_to(
+    pattern: &str,
+    projects_dir: &Path,
+    home_dir: Option<&Path>,
+) -> Option<String> {
+    let expanded = match pattern.strip_prefix('~') {
+        Some(after_tilde) if after_tilde.is_empty() || after_tilde.starts_with(['/', '\\']) => {
+            format!("{}{after_tilde}", home_dir?.display())
+        }
+        Some(_) => return None,
+        None => pattern.to_string(),
+    };
+    let expanded = expanded.replace('\\', "/");
+    let projects_prefix = projects_dir.to_string_lossy().replace('\\', "/");
+    let rest = expanded.strip_prefix(projects_prefix.trim_end_matches('/'))?;
+    let relative = match rest.strip_prefix('/') {
+        Some(inside) => inside,
+        None if rest.is_empty() || rest.starts_with('*') => rest,
+        None => return None,
+    };
+    let matched_by_containment = !pattern.contains('*');
+    if matched_by_containment {
+        return Some(format!("{relative}*"));
+    }
+    Some(relative.to_string())
 }
 
 fn glob_match(pattern: &str, text: &str) -> bool {
@@ -431,7 +506,7 @@ pub fn update_config(
     enable_artifacts: Option<String>,
     disable_artifacts: Option<String>,
 ) -> Result<()> {
-    let mut config = FilterConfig::load()?;
+    let mut config = FilterConfig::load_as_written()?;
 
     if let Some(days) = exclude_older_than {
         config.exclude_older_than_days = Some(days);
