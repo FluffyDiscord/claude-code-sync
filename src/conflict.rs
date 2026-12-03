@@ -147,10 +147,13 @@ impl Conflict {
             self.remote_timestamp.as_deref().unwrap_or("unknown")
         )
     }
+}
 
-    pub fn is_real_conflict(&self) -> bool {
-        self.local_hash != self.remote_hash
-    }
+fn holds_every_line_of(local: &ConversationSession, remote: &ConversationSession) -> Result<bool> {
+    let local_lines = local.load_entries()?;
+    let remote_lines = remote.load_entries()?;
+    let missing_lines = merge::lines_to_append(&local_lines, &remote_lines)?;
+    Ok(missing_lines.is_empty())
 }
 
 pub struct ConflictDetector {
@@ -166,14 +169,26 @@ impl ConflictDetector {
 
     pub fn detect(&mut self, pairs: &[(&ConversationSession, &ConversationSession)]) {
         for (local, remote) in pairs {
-            if local.content_hash() == remote.content_hash() {
+            let same_content = local.content_hash() == remote.content_hash();
+            if same_content {
                 continue;
             }
 
-            let conflict = Conflict::new(local, remote);
-            if conflict.is_real_conflict() {
-                self.conflicts.push(conflict);
+            let settled = match holds_every_line_of(local, remote) {
+                Ok(holds_every_line) => holds_every_line,
+                Err(error) => {
+                    log::debug!(
+                        "Treating {} as diverged from the repo copy; failed to compare their lines: {error:#}",
+                        local.file_path.display()
+                    );
+                    false
+                }
+            };
+            if settled {
+                continue;
             }
+
+            self.conflicts.push(Conflict::new(local, remote));
         }
     }
 
