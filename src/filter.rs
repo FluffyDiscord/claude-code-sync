@@ -149,6 +149,50 @@ impl FilterConfig {
     }
 
     pub fn should_include(&self, file_path: &Path) -> bool {
+        let path_text = file_path.to_string_lossy();
+        self.fits_file_limits(file_path) && self.matches_patterns(&path_text)
+    }
+
+    pub fn should_include_transcript(&self, projects_dir: &Path, file_path: &Path) -> bool {
+        let relative = file_path.strip_prefix(projects_dir).unwrap_or(file_path);
+        let pattern_path = self.pattern_path(relative);
+        self.fits_file_limits(file_path) && self.matches_patterns(&pattern_path)
+    }
+
+    fn pattern_path(&self, relative: &Path) -> String {
+        let mut parts = relative
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy().into_owned());
+        let Some(project_dir) = parts.next() else {
+            return String::new();
+        };
+        let local_project_dir = match self.project_map.get(&project_dir) {
+            Some(project_path) => crate::project_map::encode_project_path(project_path),
+            None => project_dir,
+        };
+        std::iter::once(local_project_dir)
+            .chain(parts)
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
+    fn matches_patterns(&self, path_text: &str) -> bool {
+        let is_excluded = self
+            .exclude_patterns
+            .iter()
+            .any(|pattern| glob_match(pattern, path_text));
+        if is_excluded {
+            return false;
+        }
+        let includes_everything = self.include_patterns.is_empty();
+        includes_everything
+            || self
+                .include_patterns
+                .iter()
+                .any(|pattern| glob_match(pattern, path_text))
+    }
+
+    fn fits_file_limits(&self, file_path: &Path) -> bool {
         if self.exclude_attachments {
             if let Some(ext) = file_path.extension() {
                 if ext != "jsonl" {
@@ -159,29 +203,6 @@ impl FilterConfig {
 
         if let Ok(metadata) = fs::metadata(file_path) {
             if metadata.len() > self.max_file_size_bytes {
-                return false;
-            }
-        }
-
-        let path_str = file_path.to_string_lossy();
-
-        if !self.exclude_patterns.is_empty() {
-            for pattern in &self.exclude_patterns {
-                if glob_match(pattern, &path_str) {
-                    return false;
-                }
-            }
-        }
-
-        if !self.include_patterns.is_empty() {
-            let mut matches_include = false;
-            for pattern in &self.include_patterns {
-                if glob_match(pattern, &path_str) {
-                    matches_include = true;
-                    break;
-                }
-            }
-            if !matches_include {
                 return false;
             }
         }

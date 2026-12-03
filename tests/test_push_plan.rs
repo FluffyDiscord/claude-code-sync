@@ -1,10 +1,12 @@
 mod common;
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
 
-use claude_code_sync::sync::discovery::discover_sessions;
+use claude_code_sync::filter::FilterConfig;
+use claude_code_sync::sync::discovery::{discover_sessions, discover_sessions_and_filtered_out};
 use claude_code_sync::sync::push::{needs_copy, plan_push};
 use common::ConfigEnv;
 use serial_test::serial;
@@ -307,5 +309,91 @@ fn mapped_projects_only_discovers_just_the_mapped_projects() {
         discovered,
         ["-home-user-myproj", "myproj"],
         "the mapped project by its local encoded path and by its repo id"
+    );
+}
+
+fn seed_mapped_project_on_both_sides() -> (TempDir, TempDir, FilterConfig) {
+    let local = TempDir::new().unwrap();
+    let repo = TempDir::new().unwrap();
+    let local_project = local.path().join("-home-user-myproj");
+    let repo_project = repo.path().join("myproj");
+    for project_dir in [&local_project, &repo_project] {
+        fs::create_dir_all(project_dir).unwrap();
+        write_transcript(&project_dir.join("s.jsonl"), PARENT_SESSION_ID, "s");
+    }
+    let mut filter = common::every_project_filter();
+    filter
+        .project_map
+        .insert("myproj".to_string(), "/home/user/myproj".into());
+    (local, repo, filter)
+}
+
+fn count_local_and_repo(local: &Path, repo: &Path, filter: &FilterConfig) -> (usize, usize) {
+    let local_found = discover_sessions(local, filter).unwrap().len();
+    let repo_found = discover_sessions(repo, filter).unwrap().len();
+    (local_found, repo_found)
+}
+
+#[test]
+#[serial]
+fn project_patterns_see_a_mapped_project_by_its_local_path_on_both_sides() {
+    let _env = ConfigEnv::new();
+    let (local, repo, mut filter) = seed_mapped_project_on_both_sides();
+
+    filter.exclude_patterns = vec!["home-user".to_string()];
+    assert_eq!(
+        count_local_and_repo(local.path(), repo.path(), &filter),
+        (0, 0),
+        "excluded locally, so excluded in the repository too"
+    );
+
+    filter.exclude_patterns.clear();
+    filter.include_patterns = vec!["home-user".to_string()];
+    assert_eq!(
+        count_local_and_repo(local.path(), repo.path(), &filter),
+        (1, 1),
+        "included locally, so included in the repository too"
+    );
+}
+
+#[test]
+#[serial]
+fn project_patterns_ignore_the_directories_above_the_projects_root() {
+    let _env = ConfigEnv::new();
+    let (local, repo, mut filter) = seed_mapped_project_on_both_sides();
+    let repo_root_name = repo.path().file_name().unwrap().to_string_lossy();
+    filter.exclude_patterns = vec![repo_root_name.into_owned()];
+
+    assert_eq!(
+        count_local_and_repo(local.path(), repo.path(), &filter),
+        (1, 1)
+    );
+}
+
+#[test]
+#[serial]
+fn discovery_reports_the_transcripts_the_filter_dropped() {
+    let _env = ConfigEnv::new();
+    let (local, _repo, mut filter) = seed_mapped_project_on_both_sides();
+    let project = local.path().join("-home-user-myproj");
+    let kept = project.join("s.jsonl");
+    let oversized = project.join("big.jsonl");
+    write_transcript(&oversized, PARENT_SESSION_ID, &"x".repeat(500));
+    let excluded = project.join("secret.jsonl");
+    write_transcript(&excluded, PARENT_SESSION_ID, "secret");
+    filter.max_file_size_bytes = fs::metadata(&kept).unwrap().len() + 100;
+    filter.exclude_patterns = vec!["secret".to_string()];
+
+    let discovered = discover_sessions_and_filtered_out(local.path(), &filter).unwrap();
+
+    let sessions: Vec<_> = discovered
+        .sessions
+        .iter()
+        .map(|session| session.file_path.clone())
+        .collect();
+    assert_eq!(sessions, [kept]);
+    assert_eq!(
+        discovered.filtered_out,
+        HashSet::from([oversized, excluded])
     );
 }
