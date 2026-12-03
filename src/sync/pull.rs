@@ -539,6 +539,14 @@ pub(crate) fn pull_history_confirmed_by(
                             );
                             }
                         }
+                        Err(e) if e.is::<crate::parser::TranscriptBusy>() => {
+                            println!(
+                                "  {} {}: deferred, the next sync merges it",
+                                "!".yellow(),
+                                conflict.local_file.display()
+                            );
+                            conflict.merge_error = Some(format!("{e:#}"));
+                        }
                         Err(e) => {
                             log::warn!("Smart merge failed for {}: {}", conflict.session_id, e);
                             log::info!("Falling back to manual resolution...");
@@ -663,6 +671,7 @@ pub(crate) fn pull_history_confirmed_by(
         println!("  {} non-conflicting sessions...", "Merging".cyan());
         let mut merged_count = 0;
         let mut skipped_by_project = crate::project_map::SkippedByProject::new();
+        let mut created_by_this_pull: HashSet<PathBuf> = HashSet::new();
 
         let progress = crate::progress::bar(remote_sessions.len(), "Merging sessions");
         for remote_session in remote_sessions.iter().progress_with(progress) {
@@ -708,7 +717,12 @@ pub(crate) fn pull_history_confirmed_by(
                 SyncOperation::Unchanged
             } else if transcripts_to_create.contains(dest_path.as_path()) {
                 let created = create_transcript(remote_session, &dest_path)?;
-                if created != Some(SyncOperation::Added) {
+                let created_here = created == Some(SyncOperation::Added);
+                if created_here {
+                    created_by_this_pull.insert(dest_path.clone());
+                }
+                let appeared_on_its_own = !created_by_this_pull.contains(&dest_path);
+                if appeared_on_its_own {
                     let appeared_path = dest_path.to_string_lossy();
                     created_paths.retain(|path| *path != appeared_path);
                 }

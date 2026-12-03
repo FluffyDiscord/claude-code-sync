@@ -1235,3 +1235,48 @@ fn undo_removes_a_keep_both_copy_saved_in_a_config_dir_outside_home() {
 
     assert!(conflict_copies(&copies_dir).is_empty());
 }
+
+#[test]
+#[serial_test::serial]
+fn pull_defers_a_live_transcript_ending_in_a_line_still_being_written() {
+    let half_written = r#"{"type":"user","uuid":"l2","sess"#;
+    let local = format!("{}{half_written}", transcript("s1", &["1"]));
+    let remote = transcript("s1", &["1", "r"]);
+    let fixture = pull_fixture(common::every_project_filter(), &remote, &local);
+
+    fixture.pull().unwrap();
+
+    assert_eq!(fs::read_to_string(&fixture.local_file).unwrap(), local);
+    let copies = conflict_copies(&fixture.config_dir().join("conflicts/-work-alpha"));
+    assert!(copies.is_empty(), "{copies:?}");
+}
+
+#[test]
+#[serial_test::serial]
+fn undo_removes_a_transcript_two_repo_folders_created_in_one_pull() {
+    let mut filter = common::every_project_filter();
+    filter
+        .project_map
+        .insert("alpha".to_string(), PathBuf::from("/work/alpha"));
+    let fixture = pull_fixture(filter, &transcript("s1", &["1"]), "");
+    let repo_path = fixture.root.path().join("repo");
+    let mapped_copy = repo_path.join("projects/alpha/s1.jsonl");
+    fs::create_dir_all(mapped_copy.parent().unwrap()).unwrap();
+    fs::write(&mapped_copy, transcript("s1", &["1", "2"])).unwrap();
+    let repo = GitRepo::open(&repo_path).unwrap();
+    repo.stage_all().unwrap();
+    repo.commit("the same transcript under its mapped id")
+        .unwrap();
+
+    fixture.pull().unwrap();
+    assert_eq!(
+        ConversationSession::from_file(&fixture.local_file)
+            .unwrap()
+            .message_count(),
+        2
+    );
+
+    undo_pull(None, None).unwrap();
+
+    assert!(!fixture.local_file.exists());
+}
