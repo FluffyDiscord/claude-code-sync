@@ -218,6 +218,7 @@ pub fn move_into_mapped_ids(
 }
 
 fn move_files(from: &Path, to: &Path) -> Result<()> {
+    let encoded_dir_name = from.file_name().unwrap_or_default().to_string_lossy();
     for entry in walkdir::WalkDir::new(from) {
         let entry = entry?;
         let is_file = entry.file_type().is_file();
@@ -227,7 +228,7 @@ fn move_files(from: &Path, to: &Path) -> Result<()> {
         let target = to.join(entry.path().strip_prefix(from)?);
         let id_copy_exists = target.exists();
         if id_copy_exists {
-            merge_into_id_copy(entry.path(), &target)?;
+            merge_into_id_copy(entry.path(), &target, &encoded_dir_name)?;
             continue;
         }
         if let Some(parent) = target.parent() {
@@ -239,7 +240,7 @@ fn move_files(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-fn merge_into_id_copy(encoded_copy: &Path, id_copy: &Path) -> Result<()> {
+fn merge_into_id_copy(encoded_copy: &Path, id_copy: &Path, encoded_dir_name: &str) -> Result<()> {
     let encoded_bytes = std::fs::read(encoded_copy)
         .with_context(|| format!("Failed to read {}", encoded_copy.display()))?;
     let id_bytes =
@@ -248,17 +249,51 @@ fn merge_into_id_copy(encoded_copy: &Path, id_copy: &Path) -> Result<()> {
         return Ok(());
     }
     let is_transcript = encoded_copy.extension().is_some_and(|ext| ext == "jsonl");
-    if !is_transcript {
-        log::warn!(
-            "{} differs from {}; kept the second. Undo with `claude-code-sync undo push` if it held newer content",
-            encoded_copy.display(),
-            id_copy.display()
-        );
-        return Ok(());
+    if is_transcript {
+        return append_missing_entries(encoded_copy, &encoded_bytes, id_copy, &id_bytes);
     }
+    let is_memory_index = crate::artifacts::memory_index::is_memory_index(id_copy);
+    if is_memory_index {
+        return merge_memory_indexes(&encoded_bytes, id_copy, &id_bytes);
+    }
+    keep_beside_id_copy(encoded_copy, id_copy, encoded_dir_name)
+}
 
-    let mut known: HashSet<EntryKey> = transcript_lines(&id_bytes).map(entry_key).collect();
-    let missing: Vec<&[u8]> = transcript_lines(&encoded_bytes)
+fn merge_memory_indexes(encoded_bytes: &[u8], id_copy: &Path, id_bytes: &[u8]) -> Result<()> {
+    use crate::artifacts::memory_index::merge_memory_index;
+
+    let (union_with_id_entries, _) = merge_memory_index(encoded_bytes, id_bytes);
+    let (merged, _) = merge_memory_index(id_bytes, &union_with_id_entries);
+    std::fs::write(id_copy, merged)
+        .with_context(|| format!("Failed to write {}", id_copy.display()))
+}
+
+fn keep_beside_id_copy(encoded_copy: &Path, id_copy: &Path, encoded_dir_name: &str) -> Result<()> {
+    let stem = id_copy.file_stem().unwrap_or_default().to_string_lossy();
+    let beside_name = match id_copy.extension() {
+        Some(ext) => format!("{stem}.from-{encoded_dir_name}.{}", ext.to_string_lossy()),
+        None => format!("{stem}.from-{encoded_dir_name}"),
+    };
+    let beside = id_copy.with_file_name(beside_name);
+    std::fs::rename(encoded_copy, &beside)
+        .with_context(|| format!("Failed to move {}", encoded_copy.display()))?;
+    log::warn!(
+        "{} differs from {}; kept it as {}",
+        encoded_copy.display(),
+        id_copy.display(),
+        beside.display()
+    );
+    Ok(())
+}
+
+fn append_missing_entries(
+    encoded_copy: &Path,
+    encoded_bytes: &[u8],
+    id_copy: &Path,
+    id_bytes: &[u8],
+) -> Result<()> {
+    let mut known: HashSet<EntryKey> = transcript_lines(id_bytes).map(entry_key).collect();
+    let missing: Vec<&[u8]> = transcript_lines(encoded_bytes)
         .filter(|line| known.insert(entry_key(line)))
         .collect();
     if missing.is_empty() {
@@ -824,14 +859,58 @@ mod tests {
     }
 
     fn repo_with_both_copies(id_copy: &str, encoded_copy: &str) -> (tempfile::TempDir, PathBuf) {
+        repo_with_both_copies_of("s1.jsonl", id_copy, encoded_copy)
+    }
+
+    fn repo_with_both_copies_of(
+        file: &str,
+        id_copy: &str,
+        encoded_copy: &str,
+    ) -> (tempfile::TempDir, PathBuf) {
         let repo = tempfile::TempDir::new().unwrap();
-        let id_dir = repo.path().join("shop");
-        let encoded_dir = repo.path().join("-home-user-work-shop");
-        std::fs::create_dir_all(&id_dir).unwrap();
-        std::fs::create_dir_all(&encoded_dir).unwrap();
-        std::fs::write(id_dir.join("s1.jsonl"), id_copy).unwrap();
-        std::fs::write(encoded_dir.join("s1.jsonl"), encoded_copy).unwrap();
-        (repo, id_dir.join("s1.jsonl"))
+        let id_file = repo.path().join("shop").join(file);
+        let encoded_file = repo.path().join("-home-user-work-shop").join(file);
+        std::fs::create_dir_all(id_file.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(encoded_file.parent().unwrap()).unwrap();
+        std::fs::write(&id_file, id_copy).unwrap();
+        std::fs::write(&encoded_file, encoded_copy).unwrap();
+        (repo, id_file)
+    }
+
+    #[test]
+    fn a_differing_memory_index_is_merged_with_the_id_copys_entries_winning() {
+        let (repo, id_copy) = repo_with_both_copies_of(
+            "memory/MEMORY.md",
+            "# Memory\n- [Shared](shared.md) — id version\n- [Id only](id.md) — kept\n",
+            "# Memory\n- [Shared](shared.md) — encoded version\n- [Other machine](other.md) — new\n",
+        );
+        let filter = mapped(&[("shop", "/home/user/work/shop")]);
+
+        move_into_mapped_ids(&filter, repo.path()).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&id_copy).unwrap(),
+            "# Memory\n- [Shared](shared.md) — id version\n- [Id only](id.md) — kept\n\
+             - [Other machine](other.md) — new\n"
+        );
+        assert!(!repo.path().join("-home-user-work-shop").exists());
+    }
+
+    #[test]
+    fn a_differing_other_file_is_kept_beside_the_id_copy() {
+        let (repo, id_copy) =
+            repo_with_both_copies_of("memory/notes.md", "id notes\n", "other machine notes\n");
+        let filter = mapped(&[("shop", "/home/user/work/shop")]);
+
+        move_into_mapped_ids(&filter, repo.path()).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&id_copy).unwrap(), "id notes\n");
+        assert_eq!(
+            std::fs::read_to_string(id_copy.with_file_name("notes.from--home-user-work-shop.md"))
+                .unwrap(),
+            "other machine notes\n"
+        );
+        assert!(!repo.path().join("-home-user-work-shop").exists());
     }
 
     #[test]
