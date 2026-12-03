@@ -59,7 +59,7 @@ pub struct FilterConfig {
 }
 
 fn default_lfs_patterns() -> Vec<String> {
-    vec!["*.jsonl".to_string()]
+    Vec::new()
 }
 
 fn default_max_file_size() -> u64 {
@@ -758,6 +758,14 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn enabling_lfs_leaves_transcripts_out_of_it() {
+        let config: FilterConfig = toml::from_str("enable_lfs = true").unwrap();
+
+        assert!(config.lfs_patterns.is_empty());
+        assert!(FilterConfig::default().lfs_patterns.is_empty());
+    }
 
     #[test]
     fn warn_each_skipped_file_survives_a_toml_round_trip() {

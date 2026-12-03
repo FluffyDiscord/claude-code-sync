@@ -7,7 +7,7 @@ use std::path::Path;
 
 use claude_code_sync::filter::FilterConfig;
 use claude_code_sync::sync::discovery::{discover_sessions, discover_sessions_and_filtered_out};
-use claude_code_sync::sync::push::{needs_copy, plan_push};
+use claude_code_sync::sync::push::{needs_copy, plan_push, push_session};
 use common::ConfigEnv;
 use serial_test::serial;
 use tempfile::TempDir;
@@ -267,6 +267,106 @@ fn an_older_local_copy_never_replaces_a_later_repo_copy() {
     let plan2 = plan_push(&sessions2, claude.path(), repo_projects.path(), &filter).unwrap();
     assert_eq!(plan2.modified, 0, "the later repo copy is kept");
     assert_eq!(plan2.unchanged, 3);
+}
+
+fn append_parent_line(transcript: &Path, uuid: &str, timestamp: &str) -> String {
+    let line = format!(
+        r#"{{"type":"assistant","sessionId":"{PARENT_SESSION_ID}","uuid":"{uuid}","timestamp":"{timestamp}","message":{{"text":"{uuid}"}}}}"#
+    );
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(transcript)
+        .unwrap();
+    writeln!(file, "{line}").unwrap();
+    format!("{line}\n")
+}
+
+struct PushedParent {
+    claude: TempDir,
+    repo: TempDir,
+    local_parent: std::path::PathBuf,
+    repo_parent: std::path::PathBuf,
+}
+
+impl PushedParent {
+    fn new() -> Self {
+        let claude = TempDir::new().unwrap();
+        let repo = TempDir::new().unwrap();
+        seed_claude_projects(claude.path());
+        let parent = Path::new("-home-user-myproj").join(format!("{PARENT_SESSION_ID}.jsonl"));
+        let pushed = Self {
+            local_parent: claude.path().join(&parent),
+            repo_parent: repo.path().join(&parent),
+            claude,
+            repo,
+        };
+        pushed.push();
+        pushed
+    }
+
+    fn push(&self) -> claude_code_sync::sync::push::PushPlan {
+        let claude = self.claude.path();
+        let repo = self.repo.path();
+        let filter = common::every_project_filter();
+        let sessions = discover_sessions(claude, &filter).unwrap();
+        let plan = plan_push(&sessions, claude, repo, &filter).unwrap();
+        for entry in &plan.entries {
+            let dest = repo.join(&entry.relative_path);
+            if needs_copy(entry, &dest) {
+                push_session(&sessions[entry.session_index], &dest).unwrap();
+            }
+        }
+        plan
+    }
+}
+
+#[test]
+#[serial]
+fn local_lines_the_repo_lacks_are_pushed_even_when_the_repo_copy_is_later() {
+    let _env = ConfigEnv::new();
+    let pushed = PushedParent::new();
+    let original = fs::read_to_string(&pushed.repo_parent).unwrap();
+    let repo_line = append_parent_line(&pushed.repo_parent, "repo-3", "2025-01-02T00:00:00Z");
+    let local_line = append_parent_line(&pushed.local_parent, "local-3", "2025-01-01T00:05:00Z");
+
+    let plan = pushed.push();
+
+    assert_eq!(plan.modified, 1, "the kept local line is pushed");
+    assert_eq!(
+        fs::read_to_string(&pushed.repo_parent).unwrap(),
+        format!("{original}{repo_line}{local_line}")
+    );
+}
+
+#[test]
+#[serial]
+fn repo_lines_local_lacks_survive_a_push_of_a_later_local_copy() {
+    let _env = ConfigEnv::new();
+    let pushed = PushedParent::new();
+    let original = fs::read_to_string(&pushed.repo_parent).unwrap();
+    let repo_line = append_parent_line(&pushed.repo_parent, "repo-3", "2025-01-01T00:02:00Z");
+    let local_line = append_parent_line(&pushed.local_parent, "local-3", "2025-01-03T00:00:00Z");
+
+    pushed.push();
+
+    assert_eq!(
+        fs::read_to_string(&pushed.repo_parent).unwrap(),
+        format!("{original}{repo_line}{local_line}")
+    );
+}
+
+#[test]
+#[serial]
+fn a_repo_copy_holding_every_local_line_is_left_even_when_local_is_later() {
+    let _env = ConfigEnv::new();
+    let pushed = PushedParent::new();
+    append_parent_line(&pushed.repo_parent, "repo-3", "2025-01-01T00:00:30Z");
+    let repo_copy = fs::read_to_string(&pushed.repo_parent).unwrap();
+
+    let plan = pushed.push();
+
+    assert_eq!(plan.modified, 0);
+    assert_eq!(fs::read_to_string(&pushed.repo_parent).unwrap(), repo_copy);
 }
 
 #[test]
