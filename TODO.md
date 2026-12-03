@@ -2,8 +2,7 @@
 
 ## Bugs
 
-- [ ] With `use_project_name_only`, include and exclude patterns see an unmapped repo folder by its project name, while push matched the local encoded folder name. A pattern written for the encoded name can miss on pull (`FilterConfig::pattern_path` in `src/filter.rs`).
-- [ ] A line appended to a transcript, `history.jsonl` or `MEMORY.md` after the final re-read and before the rename is lost (`write_entries_with` in `src/parser.rs`, `write_merged_with` in `src/artifacts/engine.rs`, `remove_lines_added_by_pull` and `restore_whole_file` in `src/undo/restore.rs`).
-- [ ] `purge` re-checks each session right before deleting it, but a line written between that re-check and the delete is lost (`apply` in `src/purge.rs`).
-- [ ] The push summary lists a repo transcript it skipped (a Git LFS pointer, or a copy that kept changing) as added or modified, and `plan_push` counts a repo copy it can't parse as added on every push (`src/sync/push.rs`).
-- [ ] When Claude Code creates a transcript during a pull, the pull appends the repo lines to it, but `undo pull` can't remove them: the file isn't in the snapshot or in the created files (`create_transcript` in `src/sync/pull.rs`).
+- [ ] An edit that rewrites a whole file (`MEMORY.md`, `settings.json`, a skill) between pull's or undo's last re-read and its rename is lost. Claude Code takes no lock on these files (`replace_unless_changed` in `src/live_file.rs`, `write_atomic` in `src/artifacts/engine.rs`).
+- [ ] A session that opened a transcript before `undo pull` renamed over it, and writes more than 10 ms later, loses that line (`replace_unless_changed` in `src/live_file.rs`). On Windows nothing is checked after the rename.
+- [ ] Choosing `remote` for a transcript in the conflict menu replaces the local file without a re-check, so a line written after the snapshot is lost (`apply_resolutions` in `src/interactive_conflict.rs`).
+- [ ] Two `claude-code-sync` runs on one machine at the same time aren't locked against each other.

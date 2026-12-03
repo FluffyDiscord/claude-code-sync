@@ -44,6 +44,7 @@ pub fn discover_sessions_and_filtered_out(
     base_path: &Path,
     filter: &FilterConfig,
 ) -> Result<DiscoveredSessions> {
+    let mut local_folder_names = crate::filter::LocalFolderNames::new();
     let (transcripts, filtered_out): (Vec<PathBuf>, Vec<PathBuf>) = WalkDir::new(base_path)
         .follow_links(false)
         .into_iter()
@@ -57,7 +58,8 @@ pub fn discover_sessions_and_filtered_out(
             if !is_synced {
                 return false;
             }
-            let included = filter.should_include_transcript(base_path, path);
+            let included =
+                filter.should_include_transcript(base_path, path, &mut local_folder_names);
             if !included {
                 warn_oversized(path, filter.max_file_size_bytes);
             }

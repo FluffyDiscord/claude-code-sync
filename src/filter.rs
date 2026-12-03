@@ -1,8 +1,11 @@
 use anyhow::{bail, Context, Result};
 use colored::Colorize;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+pub type LocalFolderNames = HashMap<String, String>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FilterConfig {
@@ -197,27 +200,43 @@ impl FilterConfig {
         self.fits_file_limits(file_path) && self.matches_patterns(&path_text)
     }
 
-    pub fn should_include_transcript(&self, projects_dir: &Path, file_path: &Path) -> bool {
+    pub fn should_include_transcript(
+        &self,
+        projects_dir: &Path,
+        file_path: &Path,
+        local_folder_names: &mut LocalFolderNames,
+    ) -> bool {
         let relative = file_path.strip_prefix(projects_dir).unwrap_or(file_path);
-        let pattern_path = self.pattern_path(relative);
+        let pattern_path = self.pattern_path(relative, local_folder_names);
         self.fits_file_limits(file_path) && self.matches_patterns(&pattern_path)
     }
 
-    fn pattern_path(&self, relative: &Path) -> String {
+    fn pattern_path(&self, relative: &Path, local_folder_names: &mut LocalFolderNames) -> String {
         let mut parts = relative
             .components()
             .map(|part| part.as_os_str().to_string_lossy().into_owned());
         let Some(project_dir) = parts.next() else {
             return String::new();
         };
-        let local_project_dir = match self.project_map.get(&project_dir) {
-            Some(project_path) => crate::project_map::encode_project_path(project_path),
-            None => project_dir,
-        };
-        std::iter::once(local_project_dir)
+        let local_folder_name = local_folder_names
+            .entry(project_dir)
+            .or_insert_with_key(|project_dir| self.find_local_folder_name(project_dir))
+            .clone();
+        std::iter::once(local_folder_name)
             .chain(parts)
             .collect::<Vec<_>>()
             .join("/")
+    }
+
+    fn find_local_folder_name(&self, project_dir: &str) -> String {
+        let local_projects_dir = crate::sync::discovery::claude_projects_dir().unwrap_or_default();
+        let local_project_dir =
+            crate::project_map::local_project_dir(self, &local_projects_dir, project_dir);
+        local_project_dir
+            .as_deref()
+            .and_then(Path::file_name)
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| project_dir.to_string())
     }
 
     fn matches_patterns(&self, path_text: &str) -> bool {

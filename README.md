@@ -710,7 +710,7 @@ prompt_history = false
 | `[sync_artifacts]` | all `false` | [Artifact categories](#artifact-sync) |
 | `[project_map]` | empty | `id = "/absolute/path"` |
 
-Include and exclude patterns see the path below `~/.claude/projects`, like `-home-user-work-app/<session>.jsonl`. A mapped project matches by this machine's folder name on push and pull alike.
+Include and exclude patterns see the path below `~/.claude/projects`, like `-home-user-work-app/<session>.jsonl`. A mapped project, or one stored by its name with `use_project_name_only`, matches by this machine's folder name on push and pull alike.
 
 An absolute pattern under `~/.claude/projects` is read as the path below it; without a `*` it matches as a prefix. **Any other absolute or `~` pattern stops every command that reads the config**, with an error naming the pattern. Rewrite it with `config --include-projects` / `--exclude-projects`, or in the file.
 

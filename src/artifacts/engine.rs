@@ -17,6 +17,7 @@ use super::tokens::PathTokens;
 use super::tracked::{self, SyncedHashes, SyncedIndexes, TrackedPaths};
 use super::union_jsonl::merge_history_lines;
 use crate::later_timestamps::keep_later_timestamps;
+use crate::live_file;
 
 pub fn is_category_enabled(desc: &CategoryDescriptor, filter: &FilterConfig) -> bool {
     match desc.id {
@@ -313,8 +314,6 @@ fn write_atomic(path: &Path, content: &[u8], mode_source: &Path) -> Result<()> {
     Ok(())
 }
 
-const MAX_MERGE_ATTEMPTS: usize = 5;
-
 #[derive(Debug, PartialEq, Eq)]
 enum MergeOutcome {
     Written(usize),
@@ -322,45 +321,36 @@ enum MergeOutcome {
     KeptChanging,
 }
 
-fn read_if_present(path: &Path) -> Result<Vec<u8>> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(bytes),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(error) => Err(error).with_context(|| format!("Failed to read {}", path.display())),
-    }
-}
-
 fn write_merged(
     path: &Path,
     mode_source: &Path,
     merge: impl Fn(&[u8]) -> (Vec<u8>, usize),
 ) -> Result<MergeOutcome> {
-    write_merged_with(path, mode_source, merge, || {})
+    write_merged_with(path, mode_source, merge, live_file::wait_for_late_writers)
 }
 
 fn write_merged_with(
     path: &Path,
     mode_source: &Path,
     merge: impl Fn(&[u8]) -> (Vec<u8>, usize),
-    mut before_replace: impl FnMut(),
+    on_step: impl FnMut(live_file::Step),
 ) -> Result<MergeOutcome> {
-    for _ in 0..MAX_MERGE_ATTEMPTS {
-        let held = read_if_present(path)?;
-        let (merged, new_entries) = merge(&held);
-        if merged == held {
-            return Ok(MergeOutcome::AlreadyMerged);
+    let mut new_entries = 0;
+    let merge_held = |held: Option<&[u8]>| {
+        let (merged, added) = merge(held.unwrap_or_default());
+        new_entries = added;
+        Ok(live_file::Edit::Replace(merged))
+    };
+
+    let outcome = live_file::rewrite_with(path, merge_held, on_step)?;
+    match outcome {
+        live_file::Outcome::Written => {
+            align_executable_bit(path, mode_source);
+            Ok(MergeOutcome::Written(new_entries))
         }
-        let staged = stage_beside(path, &merged, mode_source)?;
-        before_replace();
-        let current = read_if_present(path)?;
-        if current == held {
-            staged
-                .persist(path)
-                .with_context(|| format!("Failed to persist {}", path.display()))?;
-            return Ok(MergeOutcome::Written(new_entries));
-        }
+        live_file::Outcome::Kept => Ok(MergeOutcome::AlreadyMerged),
+        live_file::Outcome::KeptChanging => Ok(MergeOutcome::KeptChanging),
     }
-    Ok(MergeOutcome::KeptChanging)
 }
 
 fn hash_of_file(path: &Path) -> Option<String> {
@@ -375,8 +365,8 @@ fn changed_since_planned(path: &Path, planned_hash: &Option<String>) -> bool {
 
 fn warn_kept_changing(path: &Path) {
     log::warn!(
-        "{} kept changing while it was being merged, so it was left as it is; \
-         the next pull merges it",
+        "{} kept changing, or Claude Code kept it locked, while it was being merged, \
+         so it was left as it is; the next pull merges it",
         path.display()
     );
 }
@@ -1597,14 +1587,17 @@ pub fn apply_pull(plan: &PullPlan, interactive: bool) -> Result<ArtifactReport> 
             continue;
         }
         let still_here = delete.local_path.is_file();
-        if still_here && changed_since_planned(&delete.local_path, &delete.local_hash) {
+        let removed = if still_here {
+            live_file::remove_unless_changed(&delete.local_path, |set_aside| {
+                !changed_since_planned(set_aside, &delete.local_hash)
+            })?
+        } else {
+            true
+        };
+        if !removed {
             warn_kept_after_planning(&delete.local_path);
             counts_for(&mut by_category, delete.category).skipped += 1;
             continue;
-        }
-        if still_here {
-            fs::remove_file(&delete.local_path)
-                .with_context(|| format!("Failed to remove {}", delete.local_path.display()))?;
         }
         counts_for(&mut by_category, delete.category).deleted += 1;
         report.record(
@@ -1757,7 +1750,7 @@ mod tests {
             (text.into_bytes(), lines)
         };
         let mut appended_once = false;
-        let append_live_line = || {
+        let append_live_line = |_| {
             if appended_once {
                 return;
             }
@@ -1782,7 +1775,7 @@ mod tests {
         let index = dir.path().join(MEMORY_INDEX_FILE);
         fs::write(&index, "- [A](a.md) a\n").unwrap();
         let mut writes = 0;
-        let keep_writing = || {
+        let keep_writing = |_| {
             writes += 1;
             fs::write(&index, format!("- [A](a.md) a\n- [L{writes}](l.md) l\n")).unwrap();
         };
@@ -1795,7 +1788,7 @@ mod tests {
         let outcome = write_merged_with(&index, &index, add_remote_entry, keep_writing).unwrap();
 
         assert_eq!(outcome, MergeOutcome::KeptChanging);
-        let last_write = format!("- [A](a.md) a\n- [L{MAX_MERGE_ATTEMPTS}](l.md) l\n");
+        let last_write = format!("- [A](a.md) a\n- [L{}](l.md) l\n", live_file::MAX_ATTEMPTS);
         assert_eq!(fs::read_to_string(&index).unwrap(), last_write);
     }
 }

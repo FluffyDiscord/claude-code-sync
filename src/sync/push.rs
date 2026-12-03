@@ -35,6 +35,17 @@ pub struct PushPlan {
     pub skipped_no_cwd: usize,
 }
 
+impl PushPlan {
+    fn record(&mut self, entry: PlannedSessionPush) {
+        match entry.operation {
+            SyncOperation::Added => self.added += 1,
+            SyncOperation::Modified => self.modified += 1,
+            _ => self.unchanged += 1,
+        }
+        self.entries.push(entry);
+    }
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Default)]
 pub struct PushReport {
@@ -73,6 +84,10 @@ fn has_lines_the_repo_copy_lacks(
     session: &crate::parser::ConversationSession,
     repo_copy: &crate::parser::ConversationSession,
 ) -> Result<bool> {
+    let is_identical = repo_copy.content_hash() == session.content_hash();
+    if is_identical {
+        return Ok(false);
+    }
     let local_lines = session.load_entries()?;
     let repo_lines = repo_copy.load_entries()?;
     let local_only = crate::merge::lines_to_append(&repo_lines, &local_lines)?;
@@ -83,41 +98,63 @@ fn load_repo_copy(dest_path: &Path) -> Result<Vec<crate::parser::TranscriptLine>
     crate::parser::ConversationSession::from_file(dest_path)?.load_entries()
 }
 
-pub fn push_session(session: &crate::parser::ConversationSession, dest_path: &Path) -> Result<()> {
+fn describe_change(changes_repo_copy: bool) -> SyncOperation {
+    if changes_repo_copy {
+        SyncOperation::Modified
+    } else {
+        SyncOperation::Unchanged
+    }
+}
+
+pub fn push_session(
+    session: &crate::parser::ConversationSession,
+    dest_path: &Path,
+) -> Result<SyncOperation> {
     let pushed = write_into_repo_copy(session, dest_path);
     match pushed {
-        Err(error) if error.is::<crate::parser::TranscriptBusy>() => Ok(()),
+        Err(error) if error.is::<crate::parser::TranscriptBusy>() => Ok(SyncOperation::Unchanged),
         other => other,
     }
 }
 
-fn merge_into_unreadable_repo_copy(
-    session: &crate::parser::ConversationSession,
-    dest_path: &Path,
-    error: &anyhow::Error,
-) -> Result<()> {
+fn skips_git_lfs_pointer(dest_path: &Path) -> Result<bool> {
     let is_lfs_pointer = crate::parser::is_git_lfs_pointer(dest_path)?;
     if is_lfs_pointer {
         log::warn!(
             "Skipped {}: the sync repository holds a Git LFS pointer for it; run `git lfs pull` there",
             dest_path.display()
         );
-        return Ok(());
     }
-    log::warn!(
-        "Kept every line of {} and added the local lines it lacks; some of its lines failed to parse: {error:#}",
-        dest_path.display()
-    );
+    Ok(is_lfs_pointer)
+}
+
+fn merge_into_unreadable_repo_copy(
+    session: &crate::parser::ConversationSession,
+    dest_path: &Path,
+    error: &anyhow::Error,
+) -> Result<SyncOperation> {
+    let is_skipped = skips_git_lfs_pointer(dest_path)?;
+    if is_skipped {
+        return Ok(SyncOperation::Unchanged);
+    }
     let local_lines = session.load_entries()?;
-    crate::parser::append_missing_lines_keeping_every_line(dest_path, &local_lines)
+    let wrote = crate::parser::append_missing_lines_keeping_every_line(dest_path, &local_lines)?;
+    if wrote {
+        log::warn!(
+            "Kept every line of {} and added the local lines it lacks; some of its lines failed to parse: {error:#}",
+            dest_path.display()
+        );
+    }
+    Ok(describe_change(wrote))
 }
 
 fn write_into_repo_copy(
     session: &crate::parser::ConversationSession,
     dest_path: &Path,
-) -> Result<()> {
+) -> Result<SyncOperation> {
     if !dest_path.exists() {
-        return session.copy_to(dest_path);
+        session.copy_to(dest_path)?;
+        return Ok(SyncOperation::Added);
     }
     let repo_lines = match load_repo_copy(dest_path) {
         Ok(lines) => lines,
@@ -126,9 +163,45 @@ fn write_into_repo_copy(
     let local_lines = session.load_entries()?;
     let repo_only = crate::merge::lines_to_append(&local_lines, &repo_lines)?;
     if repo_only.is_empty() {
-        return session.copy_to(dest_path);
+        session.copy_to(dest_path)?;
+        return Ok(SyncOperation::Modified);
     }
-    crate::parser::write_entries_dropping_half_written_line(dest_path, &local_lines)
+    let wrote = crate::parser::write_entries_dropping_half_written_line(dest_path, &local_lines)?;
+    Ok(describe_change(wrote))
+}
+
+fn has_lines_the_undiscovered_repo_copy_lacks(
+    session: &crate::parser::ConversationSession,
+    dest_path: &Path,
+) -> Result<bool> {
+    let parsed = crate::parser::ConversationSession::from_file(dest_path);
+    if let Ok(repo_copy) = parsed {
+        return has_lines_the_repo_copy_lacks(session, &repo_copy);
+    }
+    let is_skipped = skips_git_lfs_pointer(dest_path)?;
+    if is_skipped {
+        return Ok(false);
+    }
+    let local_lines = session.load_entries()?;
+    let holds_every_line = crate::parser::holds_every_line(dest_path, &local_lines)?;
+    Ok(!holds_every_line)
+}
+
+fn plan_repo_copy(
+    session: &crate::parser::ConversationSession,
+    dest_path: &Path,
+    discovered_repo_copy: Option<&crate::parser::ConversationSession>,
+) -> Result<SyncOperation> {
+    if let Some(repo_copy) = discovered_repo_copy {
+        let lacks_local_lines = has_lines_the_repo_copy_lacks(session, repo_copy)?;
+        return Ok(describe_change(lacks_local_lines));
+    }
+    let is_in_repo = dest_path.exists();
+    if !is_in_repo {
+        return Ok(SyncOperation::Added);
+    }
+    let lacks_local_lines = has_lines_the_undiscovered_repo_copy_lacks(session, dest_path)?;
+    Ok(describe_change(lacks_local_lines))
 }
 
 pub fn needs_copy(entry: &PlannedSessionPush, dest_path: &Path) -> bool {
@@ -181,23 +254,10 @@ pub fn plan_push(
         };
 
         let dest_path = projects_dir.join(&relative_path);
-        let operation = if let Some(existing) = existing_map.get(&dest_path) {
-            let is_identical = existing.content_hash() == session.content_hash();
-            let repo_copy_holds_every_line =
-                is_identical || !has_lines_the_repo_copy_lacks(session, existing)?;
-            if repo_copy_holds_every_line {
-                plan.unchanged += 1;
-                SyncOperation::Unchanged
-            } else {
-                plan.modified += 1;
-                SyncOperation::Modified
-            }
-        } else {
-            plan.added += 1;
-            SyncOperation::Added
-        };
+        let discovered_repo_copy = existing_map.get(&dest_path).copied();
+        let operation = plan_repo_copy(session, &dest_path, discovered_repo_copy)?;
 
-        plan.entries.push(PlannedSessionPush {
+        plan.record(PlannedSessionPush {
             session_index,
             relative_path,
             operation,
@@ -453,11 +513,10 @@ pub fn push_history_with_confirmation(
     print_moves("Moved", &moved);
 
     println!("  {} sessions to sync repository...", "Copying".cyan());
-    let added_count = plan.added;
-    let modified_count = plan.modified;
-    let unchanged_count = plan.unchanged;
-    let skipped_no_cwd = plan.skipped_no_cwd;
-
+    let mut pushed = PushPlan {
+        skipped_no_cwd: plan.skipped_no_cwd,
+        ..Default::default()
+    };
     let mut pushed_conversations: Vec<ConversationSummary> = Vec::new();
 
     let progress = crate::progress::bar(plan.entries.len(), "Copying sessions");
@@ -465,9 +524,15 @@ pub fn push_history_with_confirmation(
         let session = &sessions[entry.session_index];
         let dest_path = projects_dir.join(&entry.relative_path);
 
-        if needs_copy(entry, &dest_path) {
-            push_session(session, &dest_path)?;
-        }
+        let operation = if needs_copy(entry, &dest_path) {
+            push_session(session, &dest_path)?
+        } else {
+            SyncOperation::Unchanged
+        };
+        pushed.record(PlannedSessionPush {
+            operation,
+            ..entry.clone()
+        });
 
         let relative_path_str = entry.relative_path.to_string_lossy().to_string();
         match ConversationSummary::new(
@@ -475,12 +540,16 @@ pub fn push_history_with_confirmation(
             relative_path_str.clone(),
             session.latest_timestamp().map(str::to_string),
             session.message_count(),
-            entry.operation,
+            operation,
         ) {
             Ok(summary) => pushed_conversations.push(summary),
             Err(e) => log::warn!("Failed to create summary for {}: {}", relative_path_str, e),
         }
     }
+    let added_count = pushed.added;
+    let modified_count = pushed.modified;
+    let unchanged_count = pushed.unchanged;
+    let skipped_no_cwd = pushed.skipped_no_cwd;
 
     let artifact_report = crate::artifacts::engine::push_artifacts(
         &claude_home_dir()?,
@@ -496,7 +565,7 @@ pub fn push_history_with_confirmation(
 
     let plan_is_unprinted = confirm.is_none();
     if plan_is_unprinted {
-        print_push_plan(&plan, sessions.len(), &artifact_report, verbosity);
+        print_push_plan(&pushed, sessions.len(), &artifact_report, verbosity);
     }
 
     crate::progress::while_spinning(format!("{} changes...", "Staging".cyan()), || {

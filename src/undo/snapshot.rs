@@ -145,11 +145,23 @@ impl Snapshot {
         Ok(())
     }
 
+    pub fn record_transcript_that_appeared(
+        &mut self,
+        local_file: &Path,
+        before_merge: Vec<u8>,
+        remote_file: &Path,
+    ) -> Result<()> {
+        self.files
+            .entry(local_file.to_string_lossy().to_string())
+            .or_insert(before_merge);
+        self.record_remote_transcript(local_file, remote_file)
+    }
+
     pub fn record_remote_lines(&mut self, local_file: &Path, remote: &[u8]) {
-        self.remote_lines.insert(
-            local_file.to_string_lossy().to_string(),
-            lines::identities(remote),
-        );
+        self.remote_lines
+            .entry(local_file.to_string_lossy().to_string())
+            .or_default()
+            .extend(lines::identities(remote));
     }
 
     pub fn record_pull_result<I>(&mut self, created_paths: I) -> Result<()>

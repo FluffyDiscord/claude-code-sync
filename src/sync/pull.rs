@@ -220,32 +220,27 @@ fn read_undiscovered_locals<'a>(
         .collect()
 }
 
+enum CreatedTranscript {
+    Created,
+    MergedIntoOneThatAppeared { before_merge: Vec<u8> },
+    KeptOneThatAppeared,
+}
+
 fn merge_into_appeared_transcript(
     remote: &ConversationSession,
     destination: &Path,
-) -> Option<SyncOperation> {
-    let remote_lines = match remote.load_entries() {
-        Ok(lines) => lines,
-        Err(error) => {
-            log::warn!("Kept {} as it is: {error:#}", destination.display());
-            return None;
-        }
-    };
-    let merged = crate::parser::write_entries_to_file(destination, &remote_lines);
-    if let Err(error) = merged {
-        log::warn!(
-            "Kept {} as it is; it appeared during the pull and failed to merge the remote copy: {error:#}",
-            destination.display()
-        );
-        return None;
-    }
-    Some(SyncOperation::Modified)
+) -> Result<Vec<u8>> {
+    let remote_lines = remote.load_entries()?;
+    let before_merge = std::fs::read(destination)
+        .with_context(|| format!("Failed to read {}", destination.display()))?;
+    crate::parser::write_entries_to_file(destination, &remote_lines)?;
+    Ok(before_merge)
 }
 
 fn create_transcript(
     remote: &ConversationSession,
     destination: &Path,
-) -> Result<Option<SyncOperation>> {
+) -> Result<CreatedTranscript> {
     let parent = destination
         .parent()
         .with_context(|| format!("No parent directory for {}", destination.display()))?;
@@ -275,12 +270,22 @@ fn create_transcript(
     std::fs::set_permissions(staged.path(), permissions)?;
 
     match staged.persist_noclobber(destination) {
-        Ok(_) => Ok(Some(SyncOperation::Added)),
-        Err(error) if error.error.kind() == ErrorKind::AlreadyExists => {
-            Ok(merge_into_appeared_transcript(remote, destination))
-        }
+        Ok(_) => return Ok(CreatedTranscript::Created),
+        Err(error) if error.error.kind() == ErrorKind::AlreadyExists => {}
         Err(error) => {
-            Err(error.error).with_context(|| format!("Failed to create {}", destination.display()))
+            return Err(error.error)
+                .with_context(|| format!("Failed to create {}", destination.display()))
+        }
+    }
+    let merged = merge_into_appeared_transcript(remote, destination);
+    match merged {
+        Ok(before_merge) => Ok(CreatedTranscript::MergedIntoOneThatAppeared { before_merge }),
+        Err(error) => {
+            log::warn!(
+                "Kept {} as it is; it appeared during the pull and failed to merge the remote copy: {error:#}",
+                destination.display()
+            );
+            Ok(CreatedTranscript::KeptOneThatAppeared)
         }
     }
 }
@@ -466,7 +471,7 @@ pub(crate) fn pull_history_confirmed_by(
         }
     }
 
-    let saved_snapshot = if writes_anything {
+    let mut saved_snapshot = if writes_anything {
         let mut files_to_snapshot: Vec<PathBuf> = detector
             .conflicts()
             .iter()
@@ -720,8 +725,7 @@ pub(crate) fn pull_history_confirmed_by(
                 SyncOperation::Unchanged
             } else if transcripts_to_create.contains(dest_path.as_path()) {
                 let created = create_transcript(remote_session, &dest_path)?;
-                let created_here = created == Some(SyncOperation::Added);
-                if created_here {
+                if matches!(created, CreatedTranscript::Created) {
                     created_by_this_pull.insert(dest_path.clone());
                 }
                 let appeared_on_its_own = !created_by_this_pull.contains(&dest_path);
@@ -729,13 +733,28 @@ pub(crate) fn pull_history_confirmed_by(
                     let appeared_path = dest_path.to_string_lossy();
                     created_paths.retain(|path| *path != appeared_path);
                 }
-                let Some(operation) = created else {
-                    continue;
+                let operation = match created {
+                    CreatedTranscript::Created => {
+                        added_count += 1;
+                        SyncOperation::Added
+                    }
+                    CreatedTranscript::MergedIntoOneThatAppeared { before_merge } => {
+                        let snapshot_to_undo_from = saved_snapshot
+                            .as_mut()
+                            .filter(|_| appeared_on_its_own)
+                            .map(|saved| &mut saved.snapshot);
+                        if let Some(snapshot) = snapshot_to_undo_from {
+                            snapshot.record_transcript_that_appeared(
+                                &dest_path,
+                                before_merge,
+                                &remote_session.file_path,
+                            )?;
+                        }
+                        modified_count += 1;
+                        SyncOperation::Modified
+                    }
+                    CreatedTranscript::KeptOneThatAppeared => continue,
                 };
-                match operation {
-                    SyncOperation::Added => added_count += 1,
-                    _ => modified_count += 1,
-                }
                 merged_count += 1;
                 operation
             } else {
@@ -1057,6 +1076,8 @@ mod tests {
         );
 
         let local_after = std::fs::read_to_string(&local_transcript).unwrap();
+        let undone = crate::undo::undo_pull(None, None);
+        let local_after_undo = std::fs::read_to_string(&local_transcript).unwrap();
         for (name, value) in saved_env {
             match value {
                 Some(value) => std::env::set_var(name, value),
@@ -1065,6 +1086,8 @@ mod tests {
         }
         pulled.unwrap();
         assert_eq!(local_after, format!("{local_line}{remote_line}"));
+        undone.unwrap();
+        assert_eq!(local_after_undo, local_line);
     }
 
     #[test]

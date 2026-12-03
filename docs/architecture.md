@@ -18,6 +18,7 @@ Every git call shells out to the `git` CLI, so hooks, LFS and credential helpers
 | `src/interactive_conflict.rs` | The fallback for transcripts smart merge can't handle, including the keep-both copy, plus `is_interactive` and `ask_confirmation`. |
 | `src/datetime.rs` | Date-time helpers on `time`: RFC 3339 parse, "now" and the shared display formats. |
 | `src/later_timestamps.rs` | `keep_later_timestamps`: merges two files that differ only in date-times. |
+| `src/live_file.rs` | Rewrites and deletes files a running Claude Code may be writing (see [Files Claude Code is writing](#files-claude-code-is-writing)). |
 | `src/merge_tool.rs` | The per-file `remote` / `local` / `merge` / `stop` prompt and the external merge tool runner. |
 | `src/project_map.rs` | Path encoding, project ids, the sparse checkout list and the move into mapped ids. |
 | `src/purge.rs` | Retention window, purge plan, deletion and the purge commit. |
@@ -70,7 +71,7 @@ flowchart TD
 5. Plan the artifact changes.
 6. With `--interactive` in a terminal, ask `Pull?`. Answering no runs `git reset --keep` back to the commit noted in step 3 and stops: `~/.claude` stays untouched, no snapshot is saved, and `sync` skips its push.
 7. Snapshot what the pull will touch, if anything (see [Undo](#undo-snapshots-and-history)), and save it to disk. A failed save stops the pull before anything is written.
-8. Smart-merge every paired transcript that lacks a line of its repo copy (see [Transcript smart merge](#transcript-smart-merge)), then create remote transcripts that don't exist locally. Each is copied to a temp file and renamed into place only while no file exists there. When Claude Code created the file during the pull, the repo lines it lacks are appended to it instead, and it isn't counted as created, so `undo pull` leaves it alone.
+8. Smart-merge every paired transcript that lacks a line of its repo copy (see [Transcript smart merge](#transcript-smart-merge)), then create remote transcripts that don't exist locally. Each is copied to a temp file and renamed into place only while no file exists there. When Claude Code created the file during the pull, the repo lines it lacks are appended to it instead. It isn't counted as created: `undo pull` removes those lines and keeps the file.
 9. Apply the artifact plan, then record the synced hashes.
 10. Add the hash of every file the pull wrote or created to the snapshot, append the operation to the history and prune old snapshots. Steps 8–9 run as one write phase: when it fails, step 10 still runs before the error is returned, so `undo pull` reverts what was written. The history entry points at the snapshot even when updating the snapshot fails.
 
@@ -86,7 +87,7 @@ The branch is `--branch`, else the repo's current branch, else `main`. The remot
 6. With `enable_lfs`, run `git lfs install --local` and add the LFS lines.
 7. Write the managed `.gitattributes` rules.
 8. Move repo folders stored under an encoded path into their mapped id.
-9. Copy each transcript that has entries the repo copy lacks, compared by `uuid`, or by exact JSON for entries without one. When the repo copy also has entries the local one lacks, only the local-only lines are appended to it. A repo copy ending in a half-written line has that fragment dropped first, with a warning. A repo copy with lines the parser rejects keeps every raw line, and local lines whose `uuid` (read from the plain JSON) or exact text it lacks are appended, with a warning. A repo copy that is a Git LFS pointer is skipped with a warning. A repo copy that keeps changing while push writes it is skipped too; the push still succeeds.
+9. Copy each transcript that has entries the repo copy lacks, compared by `uuid`, or by exact JSON for entries without one. When the repo copy also has entries the local one lacks, only the local-only lines are appended to it. A repo copy ending in a half-written line has that fragment dropped first, with a warning. A repo copy with lines the parser rejects keeps every raw line, and local lines whose `uuid` (read from the plain JSON) or exact text it lacks are appended, with a warning. A repo copy that is a Git LFS pointer is skipped with a warning. A repo copy that keeps changing while push writes it is skipped too; the push still succeeds. The plan and the summary count a skipped repo copy as unchanged, and one the parser rejects as modified only when it lacks a local line.
 10. Push the artifacts, record the synced hashes and rewrite the managed `.gitignore` block.
 11. Stage everything (`git add -A`, with `--sparse` on a sparse checkout) and commit. When the staged `.gitattributes` differs from the last commit's, `git add --renormalize` runs too, so a transcript leaving LFS is committed as its real content. It covers only `*.jsonl` files when every changed line is a rule for a `.jsonl` pattern, else the whole repo. The default commit message is `Sync <n> sessions at <UTC time>`. Then record the operation with the commit before it.
 12. With a remote and `--push-remote` on (the default), run `git push origin <branch>` when the branch has commits `origin` lacks. That includes commits left by an earlier failed push, so it runs even when step 11 had nothing to commit.
@@ -246,7 +247,7 @@ Pull treats a paired transcript as a conflict when its content differs and the l
 
 - Every local line stays as written, byte for byte, in its order.
 - Remote entries the local file lacks are appended in remote order. A uuid the local file already holds keeps the local line.
-- The write re-reads the local file and appends only what it still lacks, through a temp file renamed over the transcript, which keeps the file's permissions. When the file changed between that read and the rename, the write starts over; after 5 attempts it fails.
+- The write re-reads the local file and appends only what it still lacks, straight onto the end of the file, so a line Claude Code appends at the same moment lands before or after it (see [Files Claude Code is writing](#files-claude-code-is-writing)). When the file changed since that read, the write starts over; after 5 attempts it fails.
 - A local file ending in a half-written line (no newline, doesn't parse) is still being written. The write waits 100 ms and re-reads, within the same 5 attempts. If the line is still unfinished, or the file keeps changing, the file is left untouched and deferred: the pull prints that the next sync merges it, with no prompt and no conflict copy.
 - The repo copy changes on the next push.
 
@@ -258,6 +259,32 @@ The merge fails when a transcript can't be read. Failed transcripts go to a fall
 `both` saves the remote copy as `<config dir>/conflicts/<project>/<session>-conflict-<UTC yyyymmdd-HHMMSS>.jsonl`, where `<project>` is the transcript's folder under `~/.claude/projects`. When a `<session>-conflict-*` copy there already holds the same content, nothing is written, so each distinct remote version is saved once. The remote copy is looked up by its repo path. Discovery skips any `.jsonl` whose name contains `-conflict-`, so copies never sync.
 
 Either fallback writes `latest-conflict-report.json`, which `report` reads.
+
+### Files Claude Code is writing
+
+A session can write to a file while pull, undo or purge changes it. `src/live_file.rs` picks the write by how Claude Code writes that file:
+
+| File | Claude Code | The change is written |
+|---|---|---|
+| A transcript, `*.jsonl` | Appends lines, no lock | Added lines → appended in place. Anything else → temp file and rename |
+| `history.jsonl` | Appends and prunes under a lock, the folder `history.jsonl.lock` beside it | Temp file and rename, holding that lock |
+| Any other file | Rewrites the whole file, no lock | Temp file and rename |
+
+- To append in place, the file is opened for appending and compared with what was read. Unchanged → the new lines go on in one write. A write that fails partway removes the piece it wrote, when that piece still ends the file. A file that can't be opened for appending, such as a read-only one, goes through the temp file instead.
+- Before a rename, the file is re-read. Changed → the write starts over, 5 attempts in all. The new file keeps the old one's permissions.
+- After renaming over a transcript, the write waits 10 ms and re-reads the replaced file through the handle it opened before the rename. Lines appended to it in the meantime are appended to the new file. Linux and macOS only.
+- The lock is taken before the read and released after the rename: 26–27 ms for a 7 MB `history.jsonl`, 130–139 ms for 35 MB. Claude Code waits about 350 ms for it, then tries again every 500 ms, up to 5 more times. While Claude Code holds the lock, the write waits 50 ms and tries again, 5 attempts in all, then leaves the file for the next pull. A lock not refreshed for 10 seconds was left behind by a killed process and is removed, the same rule Claude Code applies.
+- To delete a file, it's renamed to a temp name in its folder and checked again, then deleted or renamed back. When something re-created the path in between, the moved copy keeps its temp name and the error names it.
+
+Not covered:
+
+- A program that rewrites a whole file (an editor, a tool call on `MEMORY.md` or `settings.json`) between the last re-read and the rename. Its edit is lost.
+- A session that opened a transcript before a rename and writes to it more than 10 ms later. Only `undo pull` and a push that drops a half-written line rename over a transcript.
+- Windows: nothing is checked after a rename.
+- Network filesystems that don't append atomically, such as SMB and NFS.
+- A crash or power cut in the middle of an append, which can leave a half-written last line. The same goes for a failed write whose piece can't be removed because a session appended right after it.
+- A line a session appends in the instant between the check and the removal of a failed write's piece.
+- A purge killed after it moved a session's files aside and before it deleted them. They stay under temp names.
 
 ### Merge tool
 
@@ -346,7 +373,7 @@ Only the owner executable bit travels:
 
 - A line's identity is its `timestamp`, `project` and `display` fields when it has a `timestamp` or `display`, else the raw line.
 - Lines new to the destination are appended, then all lines are stably sorted by timestamp. A line without one takes the timestamp of the line before it.
-- Pull stages the merge in a temp file and re-reads the local file just before renaming it into place. When the file changed, the merge runs again. After 5 attempts the file is left as it is with a warning, and the next pull merges it. `MEMORY.md` merges and prunes are written the same way.
+- Pull holds Claude Code's `history.jsonl.lock` while it reads, merges and renames the file, so no prompt is saved in between (see [Files Claude Code is writing](#files-claude-code-is-writing)). When the lock stays taken or the file keeps changing for 5 attempts, the file is left as it is with a warning, and the next pull merges it. `MEMORY.md` merges and prunes are staged and re-read the same way, without a lock.
 
 ### Memory index merge
 
@@ -429,6 +456,8 @@ Running it:
 
 `purge` refuses to run while the sync repo has uncommitted changes. `purge_after_sync` skips the purge with a message instead, and the next sync runs it.
 
+Right before deleting a session, purge compares the size and modification time of its files with the plan. It then moves every file of the session aside and compares each once more (see [Files Claude Code is writing](#files-claude-code-is-writing)). All unchanged → all deleted. One changed, or one that can't be moved → all put back, and the session is kept and reported as changed or failed.
+
 ## Undo, snapshots and history
 
 ### Snapshots
@@ -441,6 +470,7 @@ A pull snapshots only when it has transcript conflicts, transcripts to copy in o
 - every artifact file the pull overwrites, unions or deletes
 - `MEMORY.md` files beside deleted memory files
 - the tracked record
+- a transcript Claude Code created during the pull, as it was right before the repo lines went in; it's added when the pull ends
 
 It also lists `deleted_files`: the transcripts, keep-both copies and artifact files the pull creates, and the tracked record when the pull creates it. `written_hashes` holds the SHA-256 of every snapshotted and created file as the pull left it. `absent_after_operation` lists the snapshotted files the pull left missing. `lines_added_by_pull` lists, per snapshotted `.jsonl` file, the lines the pull added that its repo copy holds, identified by `uuid`, else by the raw line.
 
@@ -456,10 +486,12 @@ After every pull and push, a snapshot is deleted once it's past the 5 newest of 
 
 1. Find the newest pull in the history that has a snapshot, and load it. Pulls that wrote nothing have none and are passed over.
 2. Check that every path in `deleted_files` and the snapshotted files resolves inside the home directory or `<config dir>/conflicts`. One outside → stop before touching anything.
-3. Delete each of the `deleted_files`, skipping any that changed since the pull.
+3. Delete each of the `deleted_files`, skipping any that changed since the pull. Each is moved aside and checked again before it's deleted.
 4. From each snapshotted `.jsonl` file that still exists, a transcript or `history.jsonl`, remove only the lines in `lines_added_by_pull`. Lines written since the pull stay. The result goes through a temp file and a rename; when the file changed between the read and the rename, it starts over, and after 5 attempts the undo fails.
 5. Write back every other snapshotted file, skipping any that changed since the pull: its hash differs from `written_hashes`, or it's in `absent_after_operation` and exists again. Each is staged in a temp file and checked again right before the rename. A file the pull left missing is only created if nothing has appeared there. Skipped files are kept with a warning.
 6. Drop that history entry and delete the snapshot file.
+
+Steps 3–5 follow [Files Claude Code is writing](#files-claude-code-is-writing).
 
 `--preview` lists the files steps 3–5 will delete, restore and keep.
 

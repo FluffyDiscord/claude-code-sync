@@ -29,6 +29,8 @@ pub mod merge_tool;
 
 pub mod later_timestamps;
 
+mod live_file;
+
 pub mod onboarding;
 
 pub mod parser;

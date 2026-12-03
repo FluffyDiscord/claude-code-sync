@@ -11,6 +11,7 @@ use std::time::SystemTime;
 use time::{Duration, OffsetDateTime};
 
 use crate::git::GitRepo;
+use crate::live_file::SetAside;
 use crate::sync::summary_cache::SummaryCache;
 
 pub const MINIMUM_RETENTION_DAYS: u32 = 30;
@@ -34,6 +35,10 @@ impl PlannedFile {
             modified: metadata.and_then(|metadata| metadata.modified().ok()),
             path,
         }
+    }
+
+    fn is_same_version_as(&self, other: &PlannedFile) -> bool {
+        self.bytes == other.bytes && self.modified == other.modified
     }
 }
 
@@ -544,6 +549,11 @@ pub fn plan(
 }
 
 pub fn apply(plan: &PurgePlan) -> Result<PurgeReport> {
+    apply_with(plan, |_| {})
+}
+
+#[doc(hidden)]
+pub fn apply_with(plan: &PurgePlan, mut before_removing: impl FnMut(&Path)) -> Result<PurgeReport> {
     let mut report = PurgeReport::default();
 
     for target in &plan.targets {
@@ -553,22 +563,87 @@ pub fn apply(plan: &PurgePlan) -> Result<PurgeReport> {
             continue;
         }
 
-        report.sessions += 1;
-        for file in &target.files {
-            match std::fs::remove_file(&file.path) {
-                Ok(()) => {
-                    report.files += 1;
-                    report.bytes += file.bytes;
-                }
-                Err(error) => report
-                    .failures
-                    .push(format!("{}: {error}", file.path.display())),
+        let (moved, session_set_aside) = set_session_aside(target, &mut before_removing);
+        match session_set_aside {
+            SessionSetAside::Whole => {
+                delete_session(moved, &mut report);
+                report.sessions += 1;
+                remove_empty_session_directories(&target.transcripts);
+            }
+            SessionSetAside::Changed => {
+                put_session_back(moved, &mut report);
+                report.changed.push(target.session_id.clone());
+            }
+            SessionSetAside::Failed(failure) => {
+                put_session_back(moved, &mut report);
+                report.failures.push(failure);
             }
         }
-        remove_empty_session_directories(&target.transcripts);
     }
 
     Ok(report)
+}
+
+enum SessionSetAside {
+    Whole,
+    Changed,
+    Failed(String),
+}
+
+type MovedFiles<'a> = Vec<(&'a PlannedFile, SetAside)>;
+
+fn set_session_aside<'a>(
+    target: &'a PurgeTarget,
+    before_removing: &mut impl FnMut(&Path),
+) -> (MovedFiles<'a>, SessionSetAside) {
+    let mut moved = Vec::new();
+    for file in &target.files {
+        before_removing(&file.path);
+        let moved_aside = crate::live_file::set_aside(&file.path);
+        let set_aside = match moved_aside {
+            Ok(set_aside) => set_aside,
+            Err(error) => {
+                let failure = format!("{}: {error:#}", file.path.display());
+                return (moved, SessionSetAside::Failed(failure));
+            }
+        };
+        let moved_version = PlannedFile::stat(set_aside.moved_to.clone());
+        let is_unchanged = file.is_same_version_as(&moved_version);
+        moved.push((file, set_aside));
+        if !is_unchanged {
+            return (moved, SessionSetAside::Changed);
+        }
+    }
+
+    let was_written_again = target
+        .files
+        .iter()
+        .any(|file| file.path.symlink_metadata().is_ok());
+    if was_written_again {
+        return (moved, SessionSetAside::Changed);
+    }
+    (moved, SessionSetAside::Whole)
+}
+
+fn delete_session(moved: MovedFiles, report: &mut PurgeReport) {
+    for (file, set_aside) in moved {
+        match set_aside.delete() {
+            Ok(()) => {
+                report.files += 1;
+                report.bytes += file.bytes;
+            }
+            Err(error) => report.failures.push(format!("{error:#}")),
+        }
+    }
+}
+
+fn put_session_back(moved: MovedFiles, report: &mut PurgeReport) {
+    for (_, set_aside) in moved {
+        let put_back = set_aside.put_back();
+        if let Err(error) = put_back {
+            report.failures.push(format!("{error:#}"));
+        }
+    }
 }
 
 type SummarizedTranscript = (

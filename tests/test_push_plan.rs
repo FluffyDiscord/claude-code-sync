@@ -6,6 +6,7 @@ use std::io::Write;
 use std::path::Path;
 
 use claude_code_sync::filter::FilterConfig;
+use claude_code_sync::history::SyncOperation;
 use claude_code_sync::sync::discovery::{discover_sessions, discover_sessions_and_filtered_out};
 use claude_code_sync::sync::push::{needs_copy, plan_push, push_session};
 use common::ConfigEnv;
@@ -318,6 +319,16 @@ impl PushedParent {
         }
         plan
     }
+
+    fn push_parent(&self) -> SyncOperation {
+        let filter = common::every_project_filter();
+        let sessions = discover_sessions(self.claude.path(), &filter).unwrap();
+        let local_parent = sessions
+            .iter()
+            .find(|session| session.file_path == self.local_parent)
+            .unwrap();
+        push_session(local_parent, &self.repo_parent).unwrap()
+    }
 }
 
 #[test]
@@ -388,9 +399,15 @@ fn a_git_lfs_pointer_in_the_repo_is_left_as_it_is() {
     fs::write(&pushed.repo_parent, pointer).unwrap();
     append_parent_line(&pushed.local_parent, "local-3", "2025-01-02T00:00:00Z");
 
-    pushed.push();
+    let plan = pushed.push();
 
     assert_eq!(fs::read_to_string(&pushed.repo_parent).unwrap(), pointer);
+    assert_eq!(
+        (plan.added, plan.modified),
+        (0, 0),
+        "a skipped repo copy is neither added nor modified"
+    );
+    assert_eq!(pushed.push_parent(), SyncOperation::Unchanged);
 }
 
 #[test]
@@ -411,12 +428,18 @@ fn a_repo_copy_with_a_line_the_parser_rejects_keeps_every_line_and_gains_the_loc
     append_parent_line(&pushed.local_parent, "repo-3", "2025-01-02T00:00:00Z");
     let local_line = append_parent_line(&pushed.local_parent, "local-3", "2025-01-03T00:00:00Z");
 
-    pushed.push();
-    pushed.push();
+    let first_push = pushed.push();
+    let second_push = pushed.push();
 
     assert_eq!(
         fs::read_to_string(&pushed.repo_parent).unwrap(),
         format!("{repo_before}{local_line}")
+    );
+    assert_eq!((first_push.added, first_push.modified), (0, 1));
+    assert_eq!(
+        (second_push.added, second_push.modified),
+        (0, 0),
+        "the repo copy already holds every local line"
     );
 }
 
@@ -609,6 +632,30 @@ fn project_patterns_see_a_mapped_project_by_its_local_path_on_both_sides() {
 
 #[test]
 #[serial]
+fn project_patterns_see_a_project_stored_by_name_by_its_local_path_on_both_sides() {
+    let _restore = common::EnvRestore::capture();
+    let _env = ConfigEnv::new();
+    let claude = TempDir::new().unwrap();
+    let repo = TempDir::new().unwrap();
+    std::env::set_var("CLAUDE_CODE_SYNC_CLAUDE_DIR", claude.path());
+    let local = claude.path().join("projects");
+    for project_dir in [local.join("-home-user-myproj"), repo.path().join("myproj")] {
+        fs::create_dir_all(&project_dir).unwrap();
+        write_transcript(&project_dir.join("s.jsonl"), PARENT_SESSION_ID, "s");
+    }
+    let mut filter = common::every_project_filter();
+    filter.use_project_name_only = true;
+
+    filter.include_patterns = vec!["-home-user-myproj".to_string()];
+    assert_eq!(count_local_and_repo(&local, repo.path(), &filter), (1, 1));
+
+    filter.include_patterns.clear();
+    filter.exclude_patterns = vec!["-home-user-myproj".to_string()];
+    assert_eq!(count_local_and_repo(&local, repo.path(), &filter), (0, 0));
+}
+
+#[test]
+#[serial]
 fn project_patterns_ignore_the_directories_above_the_projects_root() {
     let _env = ConfigEnv::new();
     let (local, repo, mut filter) = seed_mapped_project_on_both_sides();
@@ -642,7 +689,8 @@ fn an_absolute_exclude_under_the_projects_root_still_excludes_its_project() {
     let filter = load_filter_with_exclude(claude.path(), &exclude).unwrap();
 
     let transcript = private_project.join(format!("{PARENT_SESSION_ID}.jsonl"));
-    assert!(!filter.should_include_transcript(&projects_dir, &transcript));
+    let mut local_folder_names = claude_code_sync::filter::LocalFolderNames::new();
+    assert!(!filter.should_include_transcript(&projects_dir, &transcript, &mut local_folder_names));
     assert!(discover_sessions(&projects_dir, &filter)
         .unwrap()
         .is_empty());

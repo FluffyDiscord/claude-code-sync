@@ -320,6 +320,56 @@ fn a_session_resumed_between_the_check_and_the_purge_is_kept() {
 }
 
 #[test]
+fn a_line_written_right_before_a_transcript_is_deleted_keeps_it() {
+    let machines = Machines::new();
+    let (resumed, stored) = machines.pushed("resumed", 400);
+    let tool_result = resumed
+        .parent()
+        .unwrap()
+        .join("resumed/tool-results/out.txt");
+    let stored_tool_result = stored
+        .parent()
+        .unwrap()
+        .join("resumed/tool-results/out.txt");
+    for sidecar in [&tool_result, &stored_tool_result] {
+        fs::create_dir_all(sidecar.parent().unwrap()).unwrap();
+        fs::write(sidecar, "output").unwrap();
+    }
+    machines.commit();
+    let plan = machines.plan(DEFAULT_RETENTION_DAYS);
+    assert_eq!(plan.targets.len(), 1);
+
+    let report = purge::apply_with(&plan, |about_to_go| {
+        if about_to_go == resumed {
+            let mut transcript = fs::OpenOptions::new().append(true).open(&resumed).unwrap();
+            transcript
+                .write_all(entry("resumed", "u2", 0).as_bytes())
+                .unwrap();
+        }
+    })
+    .unwrap();
+
+    assert_eq!(report.changed, vec!["resumed".to_string()]);
+    assert_eq!(report.sessions, 0);
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    assert!(fs::read_to_string(&resumed).unwrap().contains("\"u2\""));
+    for kept in [&tool_result, &stored_tool_result, &stored] {
+        assert!(
+            kept.is_file(),
+            "{} went with a kept session",
+            kept.display()
+        );
+    }
+    let files_left: Vec<PathBuf> = [machines.local().to_path_buf(), machines.stored()]
+        .iter()
+        .flat_map(walkdir::WalkDir::new)
+        .map(|entry| entry.unwrap().into_path())
+        .filter(|path| path.is_file())
+        .collect();
+    assert_eq!(files_left.len(), 4, "{files_left:?}");
+}
+
+#[test]
 fn a_file_written_into_a_session_after_the_check_keeps_the_session() {
     let machines = Machines::new();
     let (old, stored) = machines.pushed("old-session", 400);

@@ -4,9 +4,11 @@ use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
+
+use crate::live_file::{self, Edit, Outcome};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConversationEntry {
@@ -375,7 +377,6 @@ where
     Ok(parsed_bytes)
 }
 
-const MAX_WRITE_ATTEMPTS: usize = 5;
 const WAIT_FOR_LINE_BEING_WRITTEN: std::time::Duration = std::time::Duration::from_millis(100);
 
 #[derive(Debug)]
@@ -412,87 +413,81 @@ pub fn write_entries_to_file<P: AsRef<Path>, L: JsonLine>(path: P, entries: &[L]
         path.as_ref(),
         entries,
         HalfWrittenLastLine::WaitForIt,
-        || {},
-    )
+        live_file::wait_for_late_writers,
+    )?;
+    Ok(())
 }
 
 pub fn write_entries_dropping_half_written_line<P: AsRef<Path>, L: JsonLine>(
     path: P,
     entries: &[L],
-) -> Result<()> {
-    write_entries_with(path.as_ref(), entries, HalfWrittenLastLine::Drop, || {})
+) -> Result<bool> {
+    write_entries_with(
+        path.as_ref(),
+        entries,
+        HalfWrittenLastLine::Drop,
+        live_file::wait_for_late_writers,
+    )
 }
 
 fn write_entries_with<L: JsonLine>(
     path: &Path,
     entries: &[L],
     half_written_last_line: HalfWrittenLastLine,
-    mut before_replace: impl FnMut(),
-) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    std::fs::create_dir_all(parent)
-        .with_context(|| format!("Failed to create directory: {}", parent.display()))?;
-
+    on_step: impl FnMut(live_file::Step),
+) -> Result<bool> {
     let mut ends_in_line_being_written = false;
-    for _ in 0..MAX_WRITE_ATTEMPTS {
-        let mut content = read_if_present(path)?;
-        let held_len = content.len();
-        let (held_lines, parsed_len) = collect_lines(&content[..], path)?;
-        ends_in_line_being_written = content[parsed_len..]
+    let add_missing_entries = |held: Option<&[u8]>| {
+        let held = held.unwrap_or_default();
+        let (held_lines, parsed_len) = collect_lines(held, path)?;
+        ends_in_line_being_written = held[parsed_len..]
             .iter()
             .any(|byte| !byte.is_ascii_whitespace());
         let waits_for_the_line =
             ends_in_line_being_written && half_written_last_line == HalfWrittenLastLine::WaitForIt;
         if waits_for_the_line {
             std::thread::sleep(WAIT_FOR_LINE_BEING_WRITTEN);
-            continue;
+            return Ok(Edit::ReadAgain);
         }
-        let dropped = if ends_in_line_being_written {
+        let kept = if ends_in_line_being_written {
             log::warn!("Dropping the half-written last line of {}", path.display());
-            content.split_off(parsed_len)
+            &held[..parsed_len]
         } else {
-            Vec::new()
+            held
         };
-        let kept_len = content.len();
         let appended = crate::merge::lines_to_append(&held_lines, entries)?;
-        let nothing_to_write = appended.is_empty() && dropped.is_empty();
-        if nothing_to_write {
-            return Ok(());
-        }
+        Ok(Edit::Replace(append_lines_to(kept, &appended)?))
+    };
 
-        let ends_mid_line = content.last().is_some_and(|byte| *byte != b'\n');
-        if ends_mid_line {
-            content.push(b'\n');
-        }
-        for line in appended {
-            content.extend_from_slice(line.json_line()?.as_bytes());
-            content.push(b'\n');
-        }
-
-        let staged = stage_replacement(path, &content)?;
-
-        before_replace();
-        let current = read_if_present(path)?;
-        let is_unchanged = current.len() == held_len
-            && current[..kept_len] == content[..kept_len]
-            && current[kept_len..] == dropped[..];
-        if is_unchanged {
-            staged
-                .persist(path)
-                .with_context(|| format!("Failed to replace {}", path.display()))?;
-            return Ok(());
-        }
+    let outcome = live_file::rewrite_with(path, add_missing_entries, on_step)?;
+    match outcome {
+        Outcome::Written => Ok(true),
+        Outcome::Kept => Ok(false),
+        Outcome::KeptChanging => Err(report_busy(path, ends_in_line_being_written)),
     }
+}
 
+fn report_busy(path: &Path, ends_in_line_being_written: bool) -> anyhow::Error {
     let busy = TranscriptBusy {
         path: path.to_path_buf(),
         ends_in_line_being_written,
     };
     log::warn!("{busy}");
-    Err(busy.into())
+    busy.into()
+}
+
+fn append_lines_to<L: JsonLine>(content: &[u8], appended: &[&L]) -> Result<Vec<u8>> {
+    let mut content = content.to_vec();
+    let ends_mid_line = content.last().is_some_and(|byte| *byte != b'\n');
+    let needs_line_break = ends_mid_line && !appended.is_empty();
+    if needs_line_break {
+        content.push(b'\n');
+    }
+    for line in appended {
+        content.extend_from_slice(line.json_line()?.as_bytes());
+        content.push(b'\n');
+    }
+    Ok(content)
 }
 
 const GIT_LFS_POINTER_START: &[u8] = b"version https://git-lfs";
@@ -530,63 +525,48 @@ fn identity_of_entry<L: JsonLine>(line: &L) -> Result<LineIdentity> {
     }
 }
 
-pub fn append_missing_lines_keeping_every_line<L: JsonLine>(
-    path: &Path,
-    entries: &[L],
-) -> Result<()> {
-    let mut content = read_if_present(path)?;
-    let mut held: HashSet<LineIdentity> = content
+fn find_lines_missing_from_raw_copy<'a, L: JsonLine>(
+    raw_copy: &[u8],
+    entries: &'a [L],
+) -> Result<Vec<&'a L>> {
+    let mut held: HashSet<LineIdentity> = raw_copy
         .split(|byte| *byte == b'\n')
         .filter(|line| !line.trim_ascii().is_empty())
         .map(identity_of_raw_line)
         .collect();
 
-    let mut appended = Vec::new();
+    let mut missing = Vec::new();
     for entry in entries {
         let is_new = held.insert(identity_of_entry(entry)?);
         if is_new {
-            appended.push(entry);
+            missing.push(entry);
         }
     }
-    if appended.is_empty() {
-        return Ok(());
-    }
-
-    let ends_mid_line = content.last().is_some_and(|byte| *byte != b'\n');
-    if ends_mid_line {
-        content.push(b'\n');
-    }
-    for line in appended {
-        content.extend_from_slice(line.json_line()?.as_bytes());
-        content.push(b'\n');
-    }
-    stage_replacement(path, &content)?
-        .persist(path)
-        .with_context(|| format!("Failed to replace {}", path.display()))?;
-    Ok(())
+    Ok(missing)
 }
 
-fn stage_replacement(path: &Path, content: &[u8]) -> Result<tempfile::NamedTempFile> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut staged = tempfile::NamedTempFile::new_in(parent)
-        .with_context(|| format!("Failed to create a temp file in {}", parent.display()))?;
-    staged
-        .write_all(content)
-        .with_context(|| format!("Failed to write a temp file for {}", path.display()))?;
-    if let Ok(existing) = std::fs::metadata(path) {
-        std::fs::set_permissions(staged.path(), existing.permissions())?;
-    }
-    Ok(staged)
+pub fn holds_every_line<L: JsonLine>(path: &Path, entries: &[L]) -> Result<bool> {
+    let raw_copy =
+        std::fs::read(path).with_context(|| format!("Failed to read {}", path.display()))?;
+    let missing = find_lines_missing_from_raw_copy(&raw_copy, entries)?;
+    Ok(missing.is_empty())
 }
 
-fn read_if_present(path: &Path) -> Result<Vec<u8>> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(bytes),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(error) => Err(error).with_context(|| format!("Failed to read {}", path.display())),
+pub fn append_missing_lines_keeping_every_line<L: JsonLine>(
+    path: &Path,
+    entries: &[L],
+) -> Result<bool> {
+    let add_missing_lines = |held: Option<&[u8]>| {
+        let held = held.unwrap_or_default();
+        let missing = find_lines_missing_from_raw_copy(held, entries)?;
+        Ok(Edit::Replace(append_lines_to(held, &missing)?))
+    };
+
+    let outcome = live_file::rewrite(path, add_missing_lines)?;
+    match outcome {
+        Outcome::Written => Ok(true),
+        Outcome::Kept => Ok(false),
+        Outcome::KeptChanging => Err(report_busy(path, false)),
     }
 }
 
@@ -994,6 +974,33 @@ mod tests {
     }
 
     #[test]
+    fn a_session_that_opened_the_transcript_before_the_merge_still_writes_into_it() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let path = temp_dir.path().join("live.jsonl");
+        std::fs::write(&path, user_line("1")).unwrap();
+        let mut opened_before_the_merge = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        let merged = lines_of(&format!("{}{}", user_line("1"), user_line("remote")));
+
+        write_entries_to_file(&path, &merged).unwrap();
+        opened_before_the_merge
+            .write_all(user_line("live").as_bytes())
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!(
+                "{}{}{}",
+                user_line("1"),
+                user_line("remote"),
+                user_line("live")
+            )
+        );
+    }
+
+    #[test]
     fn a_line_appended_while_merging_is_kept() {
         let temp_dir = tempfile::TempDir::new().unwrap();
         let path = temp_dir.path().join("live.jsonl");
@@ -1002,7 +1009,7 @@ mod tests {
         let merged = lines_of(&format!("{held}{}", user_line("3")));
 
         let mut attempts = 0;
-        write_entries_with(&path, &merged, HalfWrittenLastLine::WaitForIt, || {
+        write_entries_with(&path, &merged, HalfWrittenLastLine::WaitForIt, |_| {
             attempts += 1;
             if attempts == 1 {
                 append_to(&path, &user_line("4"));
@@ -1026,7 +1033,7 @@ mod tests {
 
         let mut appended = String::new();
         let mut attempts = 0;
-        let result = write_entries_with(&path, &merged, HalfWrittenLastLine::WaitForIt, || {
+        let result = write_entries_with(&path, &merged, HalfWrittenLastLine::WaitForIt, |_| {
             attempts += 1;
             let line = user_line(&format!("live-{attempts}"));
             append_to(&path, &line);
@@ -1034,7 +1041,7 @@ mod tests {
         });
 
         assert!(result.is_err());
-        assert_eq!(attempts, MAX_WRITE_ATTEMPTS);
+        assert_eq!(attempts, live_file::MAX_ATTEMPTS);
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             format!("{}{appended}", user_line("1"))
