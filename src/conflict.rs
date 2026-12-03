@@ -16,6 +16,10 @@ pub fn is_conflict_copy(path: &Path) -> bool {
         .is_some_and(|stem| stem.contains(&copy_marker))
 }
 
+pub fn conflict_copies_root() -> Result<PathBuf> {
+    Ok(crate::config::ConfigManager::config_dir()?.join(CONFLICT_COPIES_DIR_NAME))
+}
+
 pub fn conflict_copies_dir(local_file: &Path) -> Result<PathBuf> {
     let projects_dir = crate::sync::discovery::claude_projects_dir()?;
     let transcript_dir = local_file.parent().unwrap_or_else(|| Path::new("."));
@@ -27,9 +31,7 @@ pub fn conflict_copies_dir(local_file: &Path) -> Result<PathBuf> {
             .unwrap_or_default(),
     };
 
-    Ok(crate::config::ConfigManager::config_dir()?
-        .join(CONFLICT_COPIES_DIR_NAME)
-        .join(project_folder))
+    Ok(conflict_copies_root()?.join(project_folder))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
