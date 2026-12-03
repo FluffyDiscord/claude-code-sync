@@ -1,7 +1,28 @@
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use tempfile::TempDir;
+
+pub fn isolated_config_dir() -> &'static Path {
+    static CONFIG_DIR: OnceLock<TempDir> = OnceLock::new();
+    CONFIG_DIR
+        .get_or_init(|| {
+            let dir = TempDir::new().expect("failed to create temp config dir");
+            std::env::set_var("CLAUDE_CODE_SYNC_CONFIG_DIR", dir.path());
+            dir
+        })
+        .path()
+}
+
+pub fn push_artifacts(
+    claude: &Path,
+    repo: &Path,
+    filter: &claude_code_sync::filter::FilterConfig,
+) -> anyhow::Result<claude_code_sync::artifacts::engine::ArtifactReport> {
+    isolated_config_dir();
+    claude_code_sync::artifacts::engine::push_artifacts(claude, repo, filter)
+}
 
 pub fn every_project_filter() -> claude_code_sync::filter::FilterConfig {
     claude_code_sync::filter::FilterConfig {

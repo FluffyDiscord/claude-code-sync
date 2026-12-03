@@ -634,6 +634,15 @@ fn compare_or_push_artifacts(
                         );
                         counts.unchanged += 1;
                     } else if repo_differs {
+                        if writes && !unions_index {
+                            set_aside_unagreed_repo_version(
+                                desc,
+                                &tokens,
+                                &synced_hashes,
+                                repo_root,
+                                &dest,
+                            )?;
+                        }
                         write(&dest, &src_bytes, &file.abs)?;
                         counts.modified += 1;
                         report.record(desc.id, ArtifactChangeKind::Modified, &file.rel);
@@ -836,6 +845,46 @@ fn only_repo_changed_since_sync(
     let local_unchanged = local_hash == *base_hash;
     let repo_changed = repo_hash != *base_hash;
     Ok(local_unchanged && repo_changed)
+}
+
+const REPO_VERSION_COPIES_DIR_NAME: &str = "artifacts";
+
+fn set_aside_unagreed_repo_version(
+    desc: &CategoryDescriptor,
+    tokens: &PathTokens,
+    synced_hashes: &SyncedHashes,
+    repo_root: &Path,
+    repo_path: &Path,
+) -> Result<()> {
+    let Some(key) = repo_relative(repo_root, repo_path) else {
+        return Ok(());
+    };
+    let repo_bytes = machine_bytes(desc, tokens, repo_path)?;
+    let repo_hash = tracked::hash_content(&repo_bytes);
+    let agreed_here = synced_hashes.get(&key) == Some(&repo_hash);
+    if agreed_here {
+        return Ok(());
+    }
+
+    let timestamp = crate::datetime::format_utc(
+        time::OffsetDateTime::now_utc(),
+        time::macros::format_description!("[year][month][day]-[hour][minute][second]"),
+    );
+    let copy_path = crate::conflict::conflict_copies_root()?
+        .join(REPO_VERSION_COPIES_DIR_NAME)
+        .join(format!("{key}.from-repo-{timestamp}"));
+    if let Some(copies_dir) = copy_path.parent() {
+        fs::create_dir_all(copies_dir)
+            .with_context(|| format!("Failed to create {}", copies_dir.display()))?;
+    }
+    fs::write(&copy_path, &repo_bytes)
+        .with_context(|| format!("Failed to write {}", copy_path.display()))?;
+    log::warn!(
+        "{key} in the repo holds a version this machine never pulled; it is replaced by this \
+         machine's version and saved to {}",
+        copy_path.display()
+    );
+    Ok(())
 }
 
 fn remove_from_repo(

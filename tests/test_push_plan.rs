@@ -470,6 +470,45 @@ fn project_patterns_ignore_the_directories_above_the_projects_root() {
     );
 }
 
+fn load_filter_with_exclude(claude: &Path, exclude: &str) -> anyhow::Result<FilterConfig> {
+    std::env::set_var("CLAUDE_CODE_SYNC_CLAUDE_DIR", claude);
+    let env = ConfigEnv::new();
+    let config = format!("mapped_projects_only = false\nexclude_patterns = [{exclude:?}]\n");
+    fs::write(env.config_dir().join("config.toml"), config).unwrap();
+    FilterConfig::load()
+}
+
+#[test]
+#[serial]
+fn an_absolute_exclude_under_the_projects_root_still_excludes_its_project() {
+    let _restore = common::EnvRestore::capture();
+    let claude = TempDir::new().unwrap();
+    let projects_dir = claude.path().join("projects");
+    seed_claude_projects(&projects_dir);
+    let private_project = projects_dir.join("-home-user-myproj");
+    let exclude = format!("{}/*", private_project.display());
+
+    let filter = load_filter_with_exclude(claude.path(), &exclude).unwrap();
+
+    let transcript = private_project.join(format!("{PARENT_SESSION_ID}.jsonl"));
+    assert!(!filter.should_include_transcript(&projects_dir, &transcript));
+    assert!(discover_sessions(&projects_dir, &filter)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+#[serial]
+fn an_absolute_exclude_outside_the_projects_root_refuses_to_load() {
+    let _restore = common::EnvRestore::capture();
+    let claude = TempDir::new().unwrap();
+    let exclude = "/srv/elsewhere/-home-user-private";
+
+    let error = load_filter_with_exclude(claude.path(), exclude).unwrap_err();
+
+    assert!(error.to_string().contains(exclude), "{error}");
+}
+
 #[test]
 #[serial]
 fn discovery_reports_the_transcripts_the_filter_dropped() {

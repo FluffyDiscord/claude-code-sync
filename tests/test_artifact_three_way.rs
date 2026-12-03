@@ -1,11 +1,12 @@
+mod common;
+
 use std::fs;
 use std::path::Path;
 
-use claude_code_sync::artifacts::engine::{
-    apply_pull, plan_pull, push_artifacts, record_synced_hashes,
-};
+use claude_code_sync::artifacts::engine::{apply_pull, plan_pull, record_synced_hashes};
 use claude_code_sync::artifacts::registry::ArtifactToggles;
 use claude_code_sync::filter::FilterConfig;
+use common::{isolated_config_dir, push_artifacts};
 use tempfile::TempDir;
 
 fn all_on_filter() -> FilterConfig {
@@ -14,6 +15,25 @@ fn all_on_filter() -> FilterConfig {
         mapped_projects_only: false,
         ..Default::default()
     }
+}
+
+fn saved_repo_versions(repo_relative: &str) -> Vec<String> {
+    let saved_path = isolated_config_dir()
+        .join("claude-code-sync/conflicts/artifacts")
+        .join(repo_relative);
+    let Ok(entries) = fs::read_dir(saved_path.parent().unwrap()) else {
+        return Vec::new();
+    };
+    let file_name = saved_path.file_name().unwrap().to_string_lossy();
+    let copy_prefix = format!("{file_name}.from-repo-");
+    entries
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            let name = path.file_name().unwrap().to_string_lossy();
+            name.starts_with(&copy_prefix)
+        })
+        .map(|path| read(&path))
+        .collect()
 }
 
 fn push_with(claude: &Path, repo: &Path, filter: &FilterConfig) {
@@ -68,6 +88,67 @@ fn a_file_both_machines_changed_is_settled_not_overwritten() {
         read(&b.path().join("skills/s/SKILL.md")),
         "edited on B\n",
         "with nobody to ask, this machine's edit is kept for the push"
+    );
+}
+
+#[test]
+fn a_push_over_a_version_both_machines_changed_saves_the_repo_version() {
+    let index_dir = "projects/-both-edited/memory";
+    let (repo, a, b) = two_machines_in_sync(&[
+        ("skills/both-edited/SKILL.md", "v1\n"),
+        (&format!("{index_dir}/MEMORY.md"), INDEX_SEED),
+        (&format!("{index_dir}/a.md"), "a\n"),
+    ]);
+    write(
+        &a.path().join("skills/both-edited/SKILL.md"),
+        "edited on A\n",
+    );
+    write(
+        &a.path().join(index_dir).join("MEMORY.md"),
+        "- [A](a.md) a edited on A\n",
+    );
+    push(a.path(), repo.path());
+    write(
+        &b.path().join("skills/both-edited/SKILL.md"),
+        "edited on B\n",
+    );
+    write(
+        &b.path().join(index_dir).join("MEMORY.md"),
+        "- [A](a.md) a edited on B\n",
+    );
+    pull(b.path(), repo.path());
+
+    push(b.path(), repo.path());
+
+    assert_eq!(
+        read(&repo.path().join("artifacts/skills/both-edited/SKILL.md")),
+        "edited on B\n"
+    );
+    assert_eq!(
+        saved_repo_versions("artifacts/skills/both-edited/SKILL.md"),
+        ["edited on A\n"]
+    );
+    assert!(saved_repo_versions(&format!("{index_dir}/MEMORY.md")).is_empty());
+}
+
+#[test]
+fn a_push_over_a_differing_version_without_a_base_saves_the_repo_version() {
+    let (repo, a, b) = two_machines_in_sync(&[("rules/no-base.md", "v1\n")]);
+    claude_code_sync::artifacts::tracked::forget(b.path(), repo.path()).unwrap();
+    write(&a.path().join("rules/no-base.md"), "edited on A\n");
+    push(a.path(), repo.path());
+    write(&b.path().join("rules/no-base.md"), "edited on B\n");
+    pull(b.path(), repo.path());
+
+    push(b.path(), repo.path());
+
+    assert_eq!(
+        read(&repo.path().join("artifacts/rules/no-base.md")),
+        "edited on B\n"
+    );
+    assert_eq!(
+        saved_repo_versions("artifacts/rules/no-base.md"),
+        ["edited on A\n"]
     );
 }
 
