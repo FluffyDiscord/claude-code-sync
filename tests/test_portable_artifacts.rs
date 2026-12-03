@@ -58,8 +58,10 @@ fn project_memory(claude: &Path, encoded_project: &str, file: &str) -> PathBuf {
 
 fn sync_both_ways(claude: &Path, repo: &Path, filter: &FilterConfig) {
     push_artifacts(claude, repo, filter).unwrap();
+    record_synced_hashes(claude, repo, filter).unwrap();
     let plan = plan_pull(claude, repo, filter).unwrap();
     apply_pull(&plan, false).unwrap();
+    record_synced_hashes(claude, repo, filter).unwrap();
 }
 
 #[test]
@@ -724,8 +726,7 @@ fn a_hook_deleted_here_is_gone_on_the_other_machine_too() {
     write_executable(&hook, "#!/bin/bash\n");
 
     sync_both_ways(machine_a.path(), repo.path(), &all_on_filter());
-    let plan = plan_pull(machine_b.path(), repo.path(), &all_on_filter()).unwrap();
-    apply_pull(&plan, false).unwrap();
+    sync_both_ways(machine_b.path(), repo.path(), &all_on_filter());
     assert!(machine_b.path().join("hooks/stale.sh").is_file());
 
     fs::remove_file(&hook).unwrap();
