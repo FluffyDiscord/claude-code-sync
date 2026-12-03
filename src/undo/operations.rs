@@ -4,21 +4,34 @@ use std::path::{Path, PathBuf};
 
 use super::snapshot::Snapshot;
 use crate::git::GitRepo;
-use crate::history::{OperationHistory, OperationType};
+use crate::history::{OperationHistory, OperationRecord, OperationType};
+
+pub(super) fn find_undoable_pull(history: &OperationHistory) -> Result<(&OperationRecord, &Path)> {
+    let last_pull = history
+        .get_last_operation_with_snapshot(OperationType::Pull)
+        .ok_or_else(|| {
+            let has_any_pull = history
+                .get_last_operation_by_type(OperationType::Pull)
+                .is_some();
+            if has_any_pull {
+                anyhow!("No pull in history has a snapshot. Cannot undo without a snapshot.")
+            } else {
+                anyhow!("No pull operation found in history to undo")
+            }
+        })?;
+
+    let snapshot_path = last_pull
+        .snapshot_path
+        .as_deref()
+        .ok_or_else(|| anyhow!("No snapshot found for the pull to undo"))?;
+
+    Ok((last_pull, snapshot_path))
+}
 
 pub fn undo_pull(history_path: Option<PathBuf>, allowed_base_dir: Option<&Path>) -> Result<String> {
     let history = OperationHistory::from_path(history_path.clone())?;
 
-    let last_pull = history
-        .get_last_operation_by_type(OperationType::Pull)
-        .ok_or_else(|| anyhow!("No pull operation found in history to undo"))?;
-
-    let snapshot_path = last_pull.snapshot_path.as_ref().ok_or_else(|| {
-        anyhow!(
-            "No snapshot found for last pull operation. \
-                Cannot undo without a snapshot."
-        )
-    })?;
+    let (_, snapshot_path) = find_undoable_pull(&history)?;
 
     if !snapshot_path.exists() {
         return Err(anyhow!(
@@ -47,7 +60,7 @@ pub fn undo_pull(history_path: Option<PathBuf>, allowed_base_dir: Option<&Path>)
 
     let mut history = OperationHistory::from_path(history_path.clone())?;
     history
-        .remove_last_operation_by_type(OperationType::Pull, history_path.clone())
+        .remove_operation_with_snapshot(snapshot_path, history_path.clone())
         .context("Failed to remove pull operation from history")?;
 
     if let Err(e) = fs::remove_file(snapshot_path) {

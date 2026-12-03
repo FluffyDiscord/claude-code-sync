@@ -45,6 +45,7 @@ pub(super) fn metadata_only_snapshot(
         branch: None,
         deleted_files: Vec::new(),
         written_hashes: HashMap::new(),
+        absent_after_operation: Vec::new(),
     }
 }
 

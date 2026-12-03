@@ -31,6 +31,9 @@ pub struct Snapshot {
 
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub written_hashes: HashMap<String, String>,
+
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub absent_after_operation: Vec<String>,
 }
 
 fn read_hash(path: &str) -> Result<Option<String>> {
@@ -116,6 +119,7 @@ impl Snapshot {
             branch: None,
             deleted_files: Vec::new(),
             written_hashes: HashMap::new(),
+            absent_after_operation: Vec::new(),
         })
     }
 
@@ -125,8 +129,11 @@ impl Snapshot {
     {
         let saved_paths: Vec<String> = self.files.keys().cloned().collect();
         for path in saved_paths {
-            if let Some(hash) = read_hash(&path)? {
-                self.written_hashes.insert(path, hash);
+            match read_hash(&path)? {
+                Some(hash) => {
+                    self.written_hashes.insert(path, hash);
+                }
+                None => self.absent_after_operation.push(path),
             }
         }
         for path in created_paths {
@@ -156,22 +163,31 @@ impl Snapshot {
     }
 
     pub fn list_files_changed_since_pull(&self) -> Vec<String> {
+        let created_files_still_present = self
+            .deleted_files
+            .iter()
+            .filter(|path| Path::new(path).exists());
+
         self.files
             .keys()
-            .chain(self.deleted_files.iter())
+            .chain(created_files_still_present)
             .filter(|path| self.has_changed_since_pull(path))
             .cloned()
             .collect()
     }
 
     fn has_changed_since_pull(&self, path: &str) -> bool {
+        let Ok(current_hash) = read_hash(path) else {
+            return false;
+        };
+        let was_absent_after_operation = self.absent_after_operation.iter().any(|p| p == path);
+        if was_absent_after_operation {
+            return current_hash.is_some();
+        }
         let Some(written_hash) = self.written_hashes.get(path) else {
             return false;
         };
-        let Ok(Some(current_hash)) = read_hash(path) else {
-            return false;
-        };
-        current_hash != *written_hash
+        current_hash.as_ref() != Some(written_hash)
     }
 
     pub fn save_to_disk(&self, custom_path: Option<&Path>) -> Result<PathBuf> {

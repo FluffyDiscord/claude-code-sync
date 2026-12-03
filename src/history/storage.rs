@@ -1,12 +1,12 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::record::OperationRecord;
 use super::types::OperationType;
 
-const MAX_HISTORY_SIZE: usize = 5;
+const MAX_RECORDS_PER_OPERATION_TYPE: usize = 20;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OperationHistory {
@@ -28,40 +28,104 @@ impl OperationHistory {
         crate::config::ConfigManager::operation_history_path()
     }
 
-    pub fn from_path(path: Option<PathBuf>) -> Result<Self> {
-        let bound_path = path.clone();
+    fn bound_to(path: Option<PathBuf>) -> Self {
+        let mut history = Self::new();
+        history.path = path;
+        history
+    }
 
-        let file_path = match path {
-            Some(p) => p,
-            None => Self::history_file_path()?,
-        };
+    fn resolve_file_path(path: Option<PathBuf>) -> Result<PathBuf> {
+        match path {
+            Some(p) => Ok(p),
+            None => Self::history_file_path(),
+        }
+    }
 
+    fn read_file(file_path: &Path) -> Result<Option<String>> {
         if !file_path.exists() {
-            let mut history = Self::new();
-            history.path = bound_path;
-            return Ok(history);
+            return Ok(None);
         }
 
-        let content = fs::read_to_string(&file_path).with_context(|| {
+        let content = fs::read_to_string(file_path).with_context(|| {
             format!(
                 "Failed to read operation history file from: {}",
                 file_path.display()
             )
         })?;
 
-        let mut history: OperationHistory = serde_json::from_str(&content).with_context(|| {
+        Ok(Some(content))
+    }
+
+    fn parse(content: &str, file_path: &Path) -> Result<Self> {
+        serde_json::from_str(content).with_context(|| {
             format!(
                 "Failed to parse operation history JSON from: {}",
                 file_path.display()
             )
-        })?;
-        history.path = bound_path;
+        })
+    }
+
+    pub fn from_path(path: Option<PathBuf>) -> Result<Self> {
+        let file_path = Self::resolve_file_path(path.clone())?;
+
+        let Some(content) = Self::read_file(&file_path)? else {
+            return Ok(Self::bound_to(path));
+        };
+
+        let mut history = Self::parse(&content, &file_path)?;
+        history.path = path;
 
         Ok(history)
     }
 
     pub fn load() -> Result<Self> {
         Self::from_path(None)
+    }
+
+    pub fn from_path_for_update(path: Option<PathBuf>) -> Result<Self> {
+        let file_path = Self::resolve_file_path(path.clone())?;
+
+        let Some(content) = Self::read_file(&file_path)? else {
+            return Ok(Self::bound_to(path));
+        };
+
+        match Self::parse(&content, &file_path) {
+            Ok(mut history) => {
+                history.path = path;
+                Ok(history)
+            }
+            Err(parse_error) => {
+                let corrupt_path = Self::set_aside_corrupt_file(&file_path)?;
+                log::warn!(
+                    "{parse_error:#}. Moved it to {} and started a new history.",
+                    corrupt_path.display()
+                );
+                Ok(Self::bound_to(path))
+            }
+        }
+    }
+
+    pub fn load_for_update() -> Result<Self> {
+        Self::from_path_for_update(None)
+    }
+
+    fn set_aside_corrupt_file(file_path: &Path) -> Result<PathBuf> {
+        let file_name = file_path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let stamp = crate::datetime::unix_milliseconds(time::OffsetDateTime::now_utc());
+        let corrupt_path = file_path.with_file_name(format!("{file_name}.corrupt-{stamp}"));
+
+        fs::rename(file_path, &corrupt_path).with_context(|| {
+            format!(
+                "Failed to move unreadable operation history {} to {}",
+                file_path.display(),
+                corrupt_path.display()
+            )
+        })?;
+
+        Ok(corrupt_path)
     }
 
     pub fn save_to(&self, path: Option<PathBuf>) -> Result<()> {
@@ -94,15 +158,37 @@ impl OperationHistory {
     }
 
     pub fn add_operation(&mut self, record: OperationRecord) -> Result<()> {
+        let op_type = record.operation_type;
         self.operations.insert(0, record);
-
-        if self.operations.len() > MAX_HISTORY_SIZE {
-            self.operations.truncate(MAX_HISTORY_SIZE);
-        }
+        self.evict_over_cap(op_type);
 
         self.save()?;
 
         Ok(())
+    }
+
+    fn evict_over_cap(&mut self, op_type: OperationType) {
+        while self.count_by_type(op_type) > MAX_RECORDS_PER_OPERATION_TYPE {
+            let oldest_without_undo_point = self
+                .operations
+                .iter()
+                .rposition(|op| op.operation_type == op_type && !op.has_undo_point());
+            let oldest = self
+                .operations
+                .iter()
+                .rposition(|op| op.operation_type == op_type);
+            let Some(index) = oldest_without_undo_point.or(oldest) else {
+                return;
+            };
+            self.operations.remove(index);
+        }
+    }
+
+    fn count_by_type(&self, op_type: OperationType) -> usize {
+        self.operations
+            .iter()
+            .filter(|op| op.operation_type == op_type)
+            .count()
     }
 
     pub fn get_last_operation(&self) -> Option<&OperationRecord> {
@@ -113,6 +199,32 @@ impl OperationHistory {
         self.operations
             .iter()
             .find(|op| op.operation_type == op_type)
+    }
+
+    pub fn get_last_operation_with_snapshot(
+        &self,
+        op_type: OperationType,
+    ) -> Option<&OperationRecord> {
+        self.operations
+            .iter()
+            .find(|op| op.operation_type == op_type && op.snapshot_path.is_some())
+    }
+
+    pub fn remove_operation_with_snapshot(
+        &mut self,
+        snapshot_path: &Path,
+        path: Option<PathBuf>,
+    ) -> Result<bool> {
+        let Some(index) = self
+            .operations
+            .iter()
+            .position(|op| op.snapshot_path.as_deref() == Some(snapshot_path))
+        else {
+            return Ok(false);
+        };
+        self.operations.remove(index);
+        self.save_to(path)?;
+        Ok(true)
     }
 
     pub fn list_operations(&self) -> &[OperationRecord] {
@@ -273,23 +385,50 @@ mod tests {
     }
 
     #[test]
-    fn test_operation_history_rotation() {
-        let mut history = OperationHistory::new();
+    fn test_operation_history_rotation_caps_each_type() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("operation-history.json");
+        let mut history = OperationHistory::from_path(Some(path)).unwrap();
 
-        for i in 0..7 {
+        for i in 0..MAX_RECORDS_PER_OPERATION_TYPE + 3 {
             let record =
                 OperationRecord::new(OperationType::Push, Some(format!("branch-{i}")), vec![]);
-            history.operations.insert(0, record);
+            history.add_operation(record).unwrap();
         }
+        history
+            .add_operation(OperationRecord::new(OperationType::Pull, None, vec![]))
+            .unwrap();
 
-        if history.operations.len() > MAX_HISTORY_SIZE {
-            history.operations.truncate(MAX_HISTORY_SIZE);
-        }
+        assert_eq!(history.len(), MAX_RECORDS_PER_OPERATION_TYPE + 1);
+        let oldest_push = history.operations.last().unwrap();
+        assert_eq!(oldest_push.branch, Some("branch-3".to_string()));
+    }
 
-        assert_eq!(history.len(), MAX_HISTORY_SIZE);
+    #[test]
+    fn test_load_for_update_sets_aside_an_unreadable_history() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("operation-history.json");
+        let unreadable = "{\"operations\":[{\"operation_type\":\"pull\",\"timestamp\":\"bad\"}]}";
+        fs::write(&path, unreadable).unwrap();
 
-        let last = history.get_last_operation().unwrap();
-        assert_eq!(last.branch, Some("branch-6".to_string()));
+        let mut history = OperationHistory::from_path_for_update(Some(path.clone())).unwrap();
+        history
+            .add_operation(OperationRecord::new(OperationType::Pull, None, vec![]))
+            .unwrap();
+
+        let set_aside: Vec<PathBuf> = fs::read_dir(temp_dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("operation-history.json.corrupt-")
+            })
+            .collect();
+        assert_eq!(set_aside.len(), 1);
+        assert_eq!(fs::read_to_string(&set_aside[0]).unwrap(), unreadable);
+        assert_eq!(OperationHistory::from_path(Some(path)).unwrap().len(), 1);
     }
 
     #[test]
@@ -555,10 +694,5 @@ mod tests {
         let loaded = OperationHistory::from_path(Some(path)).unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded.operations[0].operation_type, OperationType::Pull);
-    }
-
-    #[test]
-    fn test_max_history_size_constant() {
-        assert_eq!(MAX_HISTORY_SIZE, 5);
     }
 }
