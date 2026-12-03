@@ -164,12 +164,10 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn test_config_dir_override_env_all_platforms() {
-        std::env::set_var("CLAUDE_CODE_SYNC_CONFIG_DIR", "/tmp/ccs-override-test");
+        let override_dir = std::env::temp_dir().join("ccs-override-test");
+        std::env::set_var("CLAUDE_CODE_SYNC_CONFIG_DIR", &override_dir);
         let config_dir = ConfigManager::config_dir().unwrap();
         std::env::remove_var("CLAUDE_CODE_SYNC_CONFIG_DIR");
-        assert_eq!(
-            config_dir,
-            PathBuf::from("/tmp/ccs-override-test/claude-code-sync")
-        );
+        assert_eq!(config_dir, override_dir.join("claude-code-sync"));
     }
 }
