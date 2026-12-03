@@ -1,5 +1,6 @@
 use anyhow::{bail, Context, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::filter::FilterConfig;
@@ -217,6 +218,7 @@ pub fn move_into_mapped_ids(
 }
 
 fn move_files(from: &Path, to: &Path) -> Result<()> {
+    let encoded_dir_name = from.file_name().unwrap_or_default().to_string_lossy();
     for entry in walkdir::WalkDir::new(from) {
         let entry = entry?;
         let is_file = entry.file_type().is_file();
@@ -226,7 +228,7 @@ fn move_files(from: &Path, to: &Path) -> Result<()> {
         let target = to.join(entry.path().strip_prefix(from)?);
         let id_copy_exists = target.exists();
         if id_copy_exists {
-            warn_if_dropped_copy_differs(entry.path(), &target);
+            merge_into_id_copy(entry.path(), &target, &encoded_dir_name)?;
             continue;
         }
         if let Some(parent) = target.parent() {
@@ -238,17 +240,108 @@ fn move_files(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-fn warn_if_dropped_copy_differs(dropped: &Path, kept: &Path) {
-    let dropped_bytes = std::fs::read(dropped).ok();
-    let kept_bytes = std::fs::read(kept).ok();
-    if dropped_bytes == kept_bytes {
-        return;
+fn merge_into_id_copy(encoded_copy: &Path, id_copy: &Path, encoded_dir_name: &str) -> Result<()> {
+    let encoded_bytes = std::fs::read(encoded_copy)
+        .with_context(|| format!("Failed to read {}", encoded_copy.display()))?;
+    let id_bytes =
+        std::fs::read(id_copy).with_context(|| format!("Failed to read {}", id_copy.display()))?;
+    if encoded_bytes == id_bytes {
+        return Ok(());
     }
+    let is_transcript = encoded_copy.extension().is_some_and(|ext| ext == "jsonl");
+    if is_transcript {
+        return append_missing_entries(encoded_copy, &encoded_bytes, id_copy, &id_bytes);
+    }
+    let is_memory_index = crate::artifacts::memory_index::is_memory_index(id_copy);
+    if is_memory_index {
+        return merge_memory_indexes(&encoded_bytes, id_copy, &id_bytes);
+    }
+    keep_beside_id_copy(encoded_copy, id_copy, encoded_dir_name)
+}
+
+fn merge_memory_indexes(encoded_bytes: &[u8], id_copy: &Path, id_bytes: &[u8]) -> Result<()> {
+    use crate::artifacts::memory_index::merge_memory_index;
+
+    let (union_with_id_entries, _) = merge_memory_index(encoded_bytes, id_bytes);
+    let (merged, _) = merge_memory_index(id_bytes, &union_with_id_entries);
+    std::fs::write(id_copy, merged)
+        .with_context(|| format!("Failed to write {}", id_copy.display()))
+}
+
+fn keep_beside_id_copy(encoded_copy: &Path, id_copy: &Path, encoded_dir_name: &str) -> Result<()> {
+    let stem = id_copy.file_stem().unwrap_or_default().to_string_lossy();
+    let beside_name = match id_copy.extension() {
+        Some(ext) => format!("{stem}.from-{encoded_dir_name}.{}", ext.to_string_lossy()),
+        None => format!("{stem}.from-{encoded_dir_name}"),
+    };
+    let beside = id_copy.with_file_name(beside_name);
+    std::fs::rename(encoded_copy, &beside)
+        .with_context(|| format!("Failed to move {}", encoded_copy.display()))?;
     log::warn!(
-        "{} differs from {}; kept the second. Undo with `claude-code-sync undo push` if it held newer content",
-        dropped.display(),
-        kept.display()
+        "{} differs from {}; kept it as {}",
+        encoded_copy.display(),
+        id_copy.display(),
+        beside.display()
     );
+    Ok(())
+}
+
+fn append_missing_entries(
+    encoded_copy: &Path,
+    encoded_bytes: &[u8],
+    id_copy: &Path,
+    id_bytes: &[u8],
+) -> Result<()> {
+    let mut known: HashSet<EntryKey> = transcript_lines(id_bytes).map(entry_key).collect();
+    let missing: Vec<&[u8]> = transcript_lines(encoded_bytes)
+        .filter(|line| known.insert(entry_key(line)))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+
+    let mut appended = Vec::new();
+    let id_copy_ends_mid_line = id_bytes.last().is_some_and(|last| *last != b'\n');
+    if id_copy_ends_mid_line {
+        appended.push(b'\n');
+    }
+    for line in missing {
+        appended.extend_from_slice(line);
+        appended.push(b'\n');
+    }
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(id_copy)
+        .and_then(|mut file| file.write_all(&appended))
+        .with_context(|| {
+            format!(
+                "Failed to merge {} into {}",
+                encoded_copy.display(),
+                id_copy.display()
+            )
+        })
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum EntryKey<'a> {
+    Uuid(String),
+    Line(&'a [u8]),
+}
+
+fn transcript_lines(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    bytes
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.trim_ascii().is_empty())
+}
+
+fn entry_key(line: &[u8]) -> EntryKey<'_> {
+    let uuid = serde_json::from_slice::<serde_json::Value>(line)
+        .ok()
+        .and_then(|entry| entry.get("uuid")?.as_str().map(str::to_string));
+    match uuid {
+        Some(uuid) => EntryKey::Uuid(uuid),
+        None => EntryKey::Line(line),
+    }
 }
 
 fn slash_separated(path: &Path) -> String {
@@ -763,6 +856,96 @@ mod tests {
         let mut map = ProjectMap::new();
         let error = add_mapping(&mut map, "/").unwrap_err();
         assert!(error.to_string().contains("no folder name"), "{error}");
+    }
+
+    fn repo_with_both_copies(id_copy: &str, encoded_copy: &str) -> (tempfile::TempDir, PathBuf) {
+        repo_with_both_copies_of("s1.jsonl", id_copy, encoded_copy)
+    }
+
+    fn repo_with_both_copies_of(
+        file: &str,
+        id_copy: &str,
+        encoded_copy: &str,
+    ) -> (tempfile::TempDir, PathBuf) {
+        let repo = tempfile::TempDir::new().unwrap();
+        let id_file = repo.path().join("shop").join(file);
+        let encoded_file = repo.path().join("-home-user-work-shop").join(file);
+        std::fs::create_dir_all(id_file.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(encoded_file.parent().unwrap()).unwrap();
+        std::fs::write(&id_file, id_copy).unwrap();
+        std::fs::write(&encoded_file, encoded_copy).unwrap();
+        (repo, id_file)
+    }
+
+    #[test]
+    fn a_differing_memory_index_is_merged_with_the_id_copys_entries_winning() {
+        let (repo, id_copy) = repo_with_both_copies_of(
+            "memory/MEMORY.md",
+            "# Memory\n- [Shared](shared.md) — id version\n- [Id only](id.md) — kept\n",
+            "# Memory\n- [Shared](shared.md) — encoded version\n- [Other machine](other.md) — new\n",
+        );
+        let filter = mapped(&[("shop", "/home/user/work/shop")]);
+
+        move_into_mapped_ids(&filter, repo.path()).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&id_copy).unwrap(),
+            "# Memory\n- [Shared](shared.md) — id version\n- [Id only](id.md) — kept\n\
+             - [Other machine](other.md) — new\n"
+        );
+        assert!(!repo.path().join("-home-user-work-shop").exists());
+    }
+
+    #[test]
+    fn a_differing_other_file_is_kept_beside_the_id_copy() {
+        let (repo, id_copy) =
+            repo_with_both_copies_of("memory/notes.md", "id notes\n", "other machine notes\n");
+        let filter = mapped(&[("shop", "/home/user/work/shop")]);
+
+        move_into_mapped_ids(&filter, repo.path()).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&id_copy).unwrap(), "id notes\n");
+        assert_eq!(
+            std::fs::read_to_string(id_copy.with_file_name("notes.from--home-user-work-shop.md"))
+                .unwrap(),
+            "other machine notes\n"
+        );
+        assert!(!repo.path().join("-home-user-work-shop").exists());
+    }
+
+    #[test]
+    fn a_differing_encoded_copy_is_merged_into_the_id_copy_before_removal() {
+        let first = r#"{"type":"user","uuid":"1","message":{"text":"a"}}"#;
+        let second = r#"{"type":"assistant","uuid":"2","message":{"text":"b"}}"#;
+        let edited_second = r#"{"type":"assistant","uuid":"2","message":{"text":"b"} }"#;
+        let third = r#"{"type":"user","uuid":"3","message":{"text":"c"}}"#;
+        let fourth = r#"{"type":"assistant", "uuid":"4","message":{"text":"d"}}"#;
+        let (repo, id_copy) = repo_with_both_copies(
+            &format!("{first}\n{second}"),
+            &format!("{first}\n{edited_second}\n{third}\n{fourth}\n"),
+        );
+        let filter = mapped(&[("shop", "/home/user/work/shop")]);
+
+        move_into_mapped_ids(&filter, repo.path()).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&id_copy).unwrap(),
+            format!("{first}\n{second}\n{third}\n{fourth}\n"),
+            "the id copy's lines first, then the other machine's new entries verbatim"
+        );
+        assert!(!repo.path().join("-home-user-work-shop").exists());
+    }
+
+    #[test]
+    fn an_identical_encoded_copy_is_just_removed() {
+        let transcript = "{\"type\":\"user\",\"uuid\":\"1\"}\n";
+        let (repo, id_copy) = repo_with_both_copies(transcript, transcript);
+        let filter = mapped(&[("shop", "/home/user/work/shop")]);
+
+        move_into_mapped_ids(&filter, repo.path()).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&id_copy).unwrap(), transcript);
+        assert!(!repo.path().join("-home-user-work-shop").exists());
     }
 
     #[test]
