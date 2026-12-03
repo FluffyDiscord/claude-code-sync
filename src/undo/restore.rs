@@ -1,10 +1,13 @@
 use anyhow::{anyhow, Context, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
+use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
+use tempfile::NamedTempFile;
 
-use super::snapshot::Snapshot;
+use super::lines;
+use super::snapshot::{read_if_present, Snapshot};
 
 fn resolve_without_creating(path: &Path) -> Result<PathBuf> {
     if path.components().any(|c| c == Component::ParentDir) {
@@ -86,8 +89,105 @@ fn resolve_allowed_roots(allowed_base_dir: Option<&Path>) -> Result<Vec<PathBuf>
         .collect())
 }
 
+const MAX_REWRITE_ATTEMPTS: usize = 5;
+
+fn stage(target: &Path, content: &[u8]) -> Result<NamedTempFile> {
+    let parent = target
+        .parent()
+        .with_context(|| format!("No parent directory for {}", target.display()))?;
+    fs::create_dir_all(parent)
+        .with_context(|| format!("Failed to create directory: {}", parent.display()))?;
+    let mut staged = NamedTempFile::new_in(parent)
+        .with_context(|| format!("Failed to create a temp file in {}", parent.display()))?;
+    staged
+        .write_all(content)
+        .with_context(|| format!("Failed to write a temp file for {}", target.display()))?;
+    if let Ok(existing) = fs::metadata(target) {
+        fs::set_permissions(staged.path(), existing.permissions())?;
+    }
+    Ok(staged)
+}
+
+fn warn_kept(path_str: &str) {
+    eprintln!("Warning: Kept {path_str}: it changed after the pull");
+}
+
 impl Snapshot {
     pub fn restore_with_base(&self, allowed_base_dir: Option<&Path>) -> Result<()> {
+        self.restore_with_hook(allowed_base_dir, |_| {})
+    }
+
+    fn restore_whole_file(
+        &self,
+        path_str: &str,
+        target: &Path,
+        before_replace: &mut impl FnMut(&Path),
+    ) -> Result<()> {
+        let staged = stage(target, &self.files[path_str])?;
+        before_replace(target);
+
+        let current = read_if_present(target)?;
+        if self.differs_from_pull_result(path_str, current.as_deref()) {
+            warn_kept(path_str);
+            return Ok(());
+        }
+
+        if !self.was_absent_after_pull(path_str) {
+            staged
+                .persist(target)
+                .with_context(|| format!("Failed to restore file: {}", target.display()))?;
+            return Ok(());
+        }
+        match staged.persist_noclobber(target) {
+            Ok(_) => Ok(()),
+            Err(error) if error.error.kind() == ErrorKind::AlreadyExists => {
+                warn_kept(path_str);
+                Ok(())
+            }
+            Err(error) => Err(error.error)
+                .with_context(|| format!("Failed to restore file: {}", target.display())),
+        }
+    }
+
+    fn remove_lines_added_by_pull(
+        &self,
+        path_str: &str,
+        target: &Path,
+        before_replace: &mut impl FnMut(&Path),
+    ) -> Result<()> {
+        let added: HashSet<String> = self.lines_added_by_pull[path_str].iter().cloned().collect();
+
+        for _ in 0..MAX_REWRITE_ATTEMPTS {
+            let Some(current) = read_if_present(target)? else {
+                return Ok(());
+            };
+            let restored = lines::without_pull_lines(&self.files[path_str], &current, &added);
+            if restored == current {
+                return Ok(());
+            }
+
+            let staged = stage(target, &restored)?;
+            before_replace(target);
+            let rechecked = read_if_present(target)?;
+            if rechecked.as_deref() == Some(&current[..]) {
+                staged
+                    .persist(target)
+                    .with_context(|| format!("Failed to restore file: {}", target.display()))?;
+                return Ok(());
+            }
+        }
+
+        Err(anyhow!(
+            "{} kept changing while undo removed the pulled lines, so it was left as it is",
+            target.display()
+        ))
+    }
+
+    fn restore_with_hook(
+        &self,
+        allowed_base_dir: Option<&Path>,
+        mut before_replace: impl FnMut(&Path),
+    ) -> Result<()> {
         let allowed_roots = resolve_allowed_roots(allowed_base_dir)?;
 
         let mut targets: HashMap<&str, PathBuf> = HashMap::new();
@@ -99,7 +199,7 @@ impl Snapshot {
         }
 
         for path_str in self.list_files_changed_since_pull() {
-            eprintln!("Warning: Kept {path_str}: it changed after the pull");
+            warn_kept(&path_str);
         }
 
         for path_str in self.list_created_files_to_remove() {
@@ -107,17 +207,13 @@ impl Snapshot {
                 .with_context(|| format!("Failed to delete file: {path_str}"))?;
         }
 
-        for path_str in self.list_files_to_restore() {
+        for path_str in self.files.keys() {
             let target = &targets[path_str.as_str()];
-            let content = &self.files[&path_str];
-
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)
-                    .with_context(|| format!("Failed to create directory: {}", parent.display()))?;
+            if self.removes_lines_added_by_pull(path_str) {
+                self.remove_lines_added_by_pull(path_str, target, &mut before_replace)?;
+            } else if !self.has_changed_since_pull(path_str) {
+                self.restore_whole_file(path_str, target, &mut before_replace)?;
             }
-
-            fs::write(target, content)
-                .with_context(|| format!("Failed to restore file: {}", target.display()))?;
         }
 
         Ok(())
@@ -150,6 +246,59 @@ mod tests {
         snapshot.restore_with_base(Some(temp_dir.path())).unwrap();
 
         assert_eq!(fs::read_to_string(&file1).unwrap(), "original content");
+    }
+
+    fn append_once(path: &Path, text: &str) -> impl FnMut(&Path) {
+        let path = path.to_path_buf();
+        let text = text.to_string();
+        let mut appended = false;
+        move |_| {
+            if !appended {
+                let mut content = fs::read(&path).unwrap();
+                content.extend_from_slice(text.as_bytes());
+                fs::write(&path, content).unwrap();
+                appended = true;
+            }
+        }
+    }
+
+    #[test]
+    fn test_restore_keeps_a_file_that_changes_right_before_its_write() {
+        let temp_dir = tempdir().unwrap();
+        let settings = create_test_file(temp_dir.path(), "settings.json", "before the pull");
+        let mut snapshot = Snapshot::create(OperationType::Pull, vec![&settings], None).unwrap();
+        fs::write(&settings, "written by the pull").unwrap();
+        snapshot.record_pull_result(Vec::<String>::new()).unwrap();
+
+        snapshot
+            .restore_with_hook(Some(temp_dir.path()), append_once(&settings, " and edited"))
+            .unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&settings).unwrap(),
+            "written by the pull and edited"
+        );
+    }
+
+    #[test]
+    fn test_restore_keeps_a_transcript_line_appended_right_before_its_write() {
+        let temp_dir = tempdir().unwrap();
+        let transcript = create_test_file(temp_dir.path(), "s.jsonl", "{\"uuid\":\"a\"}\n");
+        let mut snapshot = Snapshot::create(OperationType::Pull, vec![&transcript], None).unwrap();
+        fs::write(&transcript, "{\"uuid\":\"a\"}\n{\"uuid\":\"pulled\"}\n").unwrap();
+        snapshot.record_pull_result(Vec::<String>::new()).unwrap();
+
+        snapshot
+            .restore_with_hook(
+                Some(temp_dir.path()),
+                append_once(&transcript, "{\"uuid\":\"live\"}\n"),
+            )
+            .unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&transcript).unwrap(),
+            "{\"uuid\":\"a\"}\n{\"uuid\":\"live\"}\n"
+        );
     }
 
     #[test]

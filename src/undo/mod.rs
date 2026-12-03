@@ -1,4 +1,5 @@
 mod cleanup;
+mod lines;
 mod operations;
 mod preview;
 mod restore;

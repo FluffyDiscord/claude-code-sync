@@ -132,3 +132,83 @@ fn undo_keeps_a_file_the_user_recreated_after_the_pull_deleted_it() {
         vec![skill.to_string_lossy().to_string()]
     );
 }
+
+fn transcript_line(uuid: &str) -> String {
+    format!("{{\"uuid\":\"{uuid}\",\"type\":\"user\",\"message\":\"{uuid} text\"}}\n")
+}
+
+fn transcript(uuids: &[&str]) -> String {
+    uuids.iter().map(|uuid| transcript_line(uuid)).collect()
+}
+
+fn append(path: &Path, text: &str) {
+    let mut content = fs::read_to_string(path).unwrap();
+    content.push_str(text);
+    fs::write(path, content).unwrap();
+}
+
+#[test]
+fn undo_keeps_a_line_a_live_session_wrote_between_the_snapshot_and_the_merge() {
+    let dir = TempDir::new().unwrap();
+    let local = dir.path().join("session.jsonl");
+    let remote = dir.path().join("remote.jsonl");
+    fs::write(&local, transcript(&["a", "b"])).unwrap();
+    fs::write(&remote, transcript(&["a", "b", "r1", "r2"])).unwrap();
+
+    let mut snapshot = Snapshot::create(OperationType::Pull, vec![&local], None).unwrap();
+    snapshot.record_remote_transcript(&local, &remote).unwrap();
+    append(&local, &transcript_line("live"));
+    append(&local, &transcript(&["r1", "r2"]));
+    snapshot.record_pull_result(Vec::<String>::new()).unwrap();
+
+    snapshot.restore_with_base(Some(dir.path())).unwrap();
+
+    assert_eq!(
+        fs::read_to_string(&local).unwrap(),
+        transcript(&["a", "b", "live"])
+    );
+}
+
+#[test]
+fn undo_removes_the_pulled_lines_and_keeps_lines_written_after_the_pull() {
+    let dir = TempDir::new().unwrap();
+    let local = dir.path().join("session.jsonl");
+    fs::write(&local, transcript(&["a", "b"])).unwrap();
+
+    let mut snapshot = Snapshot::create(OperationType::Pull, vec![&local], None).unwrap();
+    append(&local, &transcript(&["r1", "r2"]));
+    snapshot.record_pull_result(Vec::<String>::new()).unwrap();
+    append(&local, &transcript_line("after"));
+
+    snapshot.restore_with_base(Some(dir.path())).unwrap();
+
+    assert_eq!(
+        fs::read_to_string(&local).unwrap(),
+        transcript(&["a", "b", "after"])
+    );
+    assert!(snapshot.list_files_changed_since_pull().is_empty());
+}
+
+#[test]
+fn undo_of_a_v0_5_7_snapshot_restores_the_whole_transcript() {
+    use base64::Engine;
+
+    let dir = TempDir::new().unwrap();
+    let local = dir.path().join("session.jsonl");
+    let before_pull = transcript(&["a"]);
+    let after_pull = transcript(&["a", "r1"]);
+    fs::write(&local, &after_pull).unwrap();
+    let key = local.to_string_lossy().to_string();
+    let written_by_0_5_7 = serde_json::json!({
+        "snapshot_id": "4f1c2a9e-0000-4000-8000-000000000001",
+        "timestamp": "2026-11-24T20:54:33Z",
+        "operation_type": "pull",
+        "files": {&key: base64::engine::general_purpose::STANDARD.encode(&before_pull)},
+        "written_hashes": {&key: claude_code_sync::artifacts::tracked::hash_content(after_pull.as_bytes())},
+    });
+
+    let snapshot: Snapshot = serde_json::from_value(written_by_0_5_7).unwrap();
+    snapshot.restore_with_base(Some(dir.path())).unwrap();
+
+    assert_eq!(fs::read_to_string(&local).unwrap(), before_pull);
+}
