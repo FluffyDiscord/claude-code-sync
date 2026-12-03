@@ -1,21 +1,90 @@
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use claude_code_sync::purge::{self, DEFAULT_RETENTION_DAYS};
+use claude_code_sync::filter::FilterConfig;
+use claude_code_sync::git::GitRepo;
+use claude_code_sync::purge::{self, PurgePlan, DEFAULT_RETENTION_DAYS};
+use claude_code_sync::sync::{sync_bidirectional, SyncState};
+use claude_code_sync::VerbosityLevel;
+use common::EnvRestore;
+use serial_test::serial;
 use tempfile::TempDir;
 use time::format_description::well_known::Rfc3339;
 
-fn transcript(projects_dir: &Path, project: &str, session: &str, age_days: i64) -> PathBuf {
+const PROJECT: &str = "-home-user-app";
+
+struct Machines {
+    claude: TempDir,
+    repo: TempDir,
+}
+
+impl Machines {
+    fn new() -> Machines {
+        let repo = TempDir::new().unwrap();
+        GitRepo::init(repo.path()).unwrap();
+        Machines {
+            claude: TempDir::new().unwrap(),
+            repo,
+        }
+    }
+
+    fn local(&self) -> &Path {
+        self.claude.path()
+    }
+
+    fn stored(&self) -> PathBuf {
+        self.repo.path().join("projects")
+    }
+
+    fn commit(&self) {
+        let repo = GitRepo::open(self.repo.path()).unwrap();
+        repo.stage_all().unwrap();
+        repo.commit("push").unwrap();
+    }
+
+    fn pushed(&self, session: &str, age_days: i64) -> (PathBuf, PathBuf) {
+        let local = transcript(self.local(), PROJECT, session, age_days);
+        let stored = self.stored().join(PROJECT).join(format!("{session}.jsonl"));
+        fs::create_dir_all(stored.parent().unwrap()).unwrap();
+        fs::copy(&local, &stored).unwrap();
+        self.commit();
+        (local, stored)
+    }
+
+    fn plan(&self, days: u32) -> PurgePlan {
+        purge::plan(self.local(), &self.stored(), days).unwrap()
+    }
+
+    fn purge(&self, days: u32) -> usize {
+        let plan = self.plan(days);
+        let planned_bytes = plan.total_bytes();
+        let report = purge::apply(&plan).unwrap();
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+        assert_eq!(
+            report.bytes, planned_bytes,
+            "what was freed is what the plan said it would free"
+        );
+        report.sessions
+    }
+}
+
+fn entry(session: &str, uuid: &str, age_days: i64) -> String {
     let last_message = time::OffsetDateTime::now_utc() - time::Duration::days(age_days);
+    format!(
+        "{{\"type\":\"user\",\"uuid\":\"{uuid}\",\"sessionId\":\"{session}\",\
+         \"cwd\":\"/home/user/app\",\"timestamp\":\"{}\"}}\n",
+        last_message.format(&Rfc3339).unwrap()
+    )
+}
+
+fn transcript(projects_dir: &Path, project: &str, session: &str, age_days: i64) -> PathBuf {
     write_transcript(
         projects_dir,
         project,
         session,
-        &format!(
-            "{{\"type\":\"user\",\"uuid\":\"u1\",\"sessionId\":\"{session}\",\
-             \"cwd\":\"/home/user/app\",\"timestamp\":\"{}\"}}\n",
-            last_message.format(&Rfc3339).unwrap()
-        ),
+        &entry(session, "u1", age_days),
     )
 }
 
@@ -27,26 +96,12 @@ fn write_transcript(projects_dir: &Path, project: &str, session: &str, body: &st
     path
 }
 
-fn purge_with_window(claude_projects: &Path, repo_projects: &Path, days: u32) -> usize {
-    let plan = purge::plan(claude_projects, repo_projects, days).unwrap();
-    let planned_bytes = plan.total_bytes();
-    let report = purge::apply(&plan).unwrap();
-    assert!(report.failures.is_empty(), "{:?}", report.failures);
-    assert_eq!(
-        report.bytes, planned_bytes,
-        "what was freed is what the plan said it would free"
-    );
-    report.sessions
-}
-
 #[test]
 fn an_aged_out_transcript_goes_from_both_sides_at_once() {
-    let claude = TempDir::new().unwrap();
-    let repo = TempDir::new().unwrap();
-    let local = transcript(claude.path(), "-home-user-app", "old-session", 400);
-    let stored = transcript(repo.path(), "-home-user-app", "old-session", 400);
+    let machines = Machines::new();
+    let (local, stored) = machines.pushed("old-session", 400);
 
-    let purged = purge_with_window(claude.path(), repo.path(), DEFAULT_RETENTION_DAYS);
+    let purged = machines.purge(DEFAULT_RETENTION_DAYS);
 
     assert_eq!(purged, 1, "one session, both copies");
     assert!(!local.exists());
@@ -55,11 +110,10 @@ fn an_aged_out_transcript_goes_from_both_sides_at_once() {
 
 #[test]
 fn a_transcript_inside_the_window_is_untouched() {
-    let claude = TempDir::new().unwrap();
-    let repo = TempDir::new().unwrap();
-    let recent = transcript(claude.path(), "-home-user-app", "recent", 179);
+    let machines = Machines::new();
+    let (recent, _) = machines.pushed("recent", 179);
 
-    let plan = purge::plan(claude.path(), repo.path(), DEFAULT_RETENTION_DAYS).unwrap();
+    let plan = machines.plan(DEFAULT_RETENTION_DAYS);
     purge::apply(&plan).unwrap();
 
     assert!(plan.is_empty());
@@ -68,16 +122,15 @@ fn a_transcript_inside_the_window_is_untouched() {
 
 #[test]
 fn age_comes_from_the_last_message_not_the_files_mtime() {
-    let claude = TempDir::new().unwrap();
-    let repo = TempDir::new().unwrap();
-    let pulled = transcript(claude.path(), "-home-user-app", "pulled-today", 400);
+    let machines = Machines::new();
+    let (pulled, _) = machines.pushed("pulled-today", 400);
     let mtime = fs::metadata(&pulled).unwrap().modified().unwrap();
     assert!(
         mtime.elapsed().unwrap().as_secs() < 60,
         "the file itself is brand new"
     );
 
-    let purged = purge_with_window(claude.path(), repo.path(), DEFAULT_RETENTION_DAYS);
+    let purged = machines.purge(DEFAULT_RETENTION_DAYS);
 
     assert_eq!(purged, 1);
     assert!(!pulled.exists());
@@ -85,16 +138,15 @@ fn age_comes_from_the_last_message_not_the_files_mtime() {
 
 #[test]
 fn a_transcript_with_no_timestamp_is_never_purged() {
-    let claude = TempDir::new().unwrap();
-    let repo = TempDir::new().unwrap();
+    let machines = Machines::new();
     let undated = write_transcript(
-        claude.path(),
-        "-home-user-app",
+        machines.local(),
+        PROJECT,
         "undated",
         "{\"type\":\"user\",\"uuid\":\"u1\",\"sessionId\":\"undated\"}\n",
     );
 
-    let plan = purge::plan(claude.path(), repo.path(), DEFAULT_RETENTION_DAYS).unwrap();
+    let plan = machines.plan(DEFAULT_RETENTION_DAYS);
     purge::apply(&plan).unwrap();
 
     assert_eq!(plan.undated, 1);
@@ -104,9 +156,8 @@ fn a_transcript_with_no_timestamp_is_never_purged() {
 
 #[test]
 fn everything_claude_code_keeps_beside_a_transcript_goes_with_it() {
-    let claude = TempDir::new().unwrap();
-    let repo = TempDir::new().unwrap();
-    let old = transcript(claude.path(), "-home-user-app", "old-session", 400);
+    let machines = Machines::new();
+    let old = transcript(machines.local(), PROJECT, "old-session", 400);
     let project = old.parent().unwrap().to_path_buf();
     fs::create_dir_all(project.join("old-session/subagents")).unwrap();
     fs::write(project.join("old-session/subagents/sub.jsonl"), "{}\n").unwrap();
@@ -114,9 +165,19 @@ fn everything_claude_code_keeps_beside_a_transcript_goes_with_it() {
     fs::write(project.join("old-session/tool-results/out.txt"), "output").unwrap();
     fs::write(project.join("old-session.orphaned-123-a.jsonl"), "{}\n").unwrap();
     fs::write(project.join("old-session.jsonl.superseded-123"), "{}\n").unwrap();
-    let keep = transcript(claude.path(), "-home-user-app", "recent", 10);
+    let stored_project = machines.stored().join(PROJECT);
+    fs::create_dir_all(stored_project.join("old-session/subagents")).unwrap();
+    for pushed in [
+        "old-session.jsonl",
+        "old-session/subagents/sub.jsonl",
+        "old-session.orphaned-123-a.jsonl",
+    ] {
+        fs::copy(project.join(pushed), stored_project.join(pushed)).unwrap();
+    }
+    machines.commit();
+    let keep = transcript(machines.local(), PROJECT, "recent", 10);
 
-    purge_with_window(claude.path(), repo.path(), DEFAULT_RETENTION_DAYS);
+    machines.purge(DEFAULT_RETENTION_DAYS);
 
     assert!(!old.exists());
     assert!(!project.join("old-session").exists());
@@ -127,24 +188,14 @@ fn everything_claude_code_keeps_beside_a_transcript_goes_with_it() {
 
 #[test]
 fn a_subagent_transcript_never_ages_out_on_its_own() {
-    let claude = TempDir::new().unwrap();
-    let repo = TempDir::new().unwrap();
-    let parent = transcript(claude.path(), "-home-user-app", "parent", 10);
+    let machines = Machines::new();
+    let parent = transcript(machines.local(), PROJECT, "parent", 10);
     let session_dir = parent.parent().unwrap().join("parent");
     fs::create_dir_all(session_dir.join("subagents")).unwrap();
     let subagent = session_dir.join("subagents/agent.jsonl");
-    let long_ago = time::OffsetDateTime::now_utc() - time::Duration::days(400);
-    fs::write(
-        &subagent,
-        format!(
-            "{{\"type\":\"user\",\"uuid\":\"u9\",\"sessionId\":\"agent\",\
-             \"timestamp\":\"{}\"}}\n",
-            long_ago.format(&Rfc3339).unwrap()
-        ),
-    )
-    .unwrap();
+    fs::write(&subagent, entry("agent", "u9", 400)).unwrap();
 
-    let plan = purge::plan(claude.path(), repo.path(), DEFAULT_RETENTION_DAYS).unwrap();
+    let plan = machines.plan(DEFAULT_RETENTION_DAYS);
     purge::apply(&plan).unwrap();
 
     assert!(
@@ -161,12 +212,12 @@ fn a_subagent_transcript_never_ages_out_on_its_own() {
 #[test]
 fn a_session_used_recently_elsewhere_is_not_old_here() {
     for (local_age, repo_age) in [(400, 3), (3, 400)] {
-        let claude = TempDir::new().unwrap();
-        let repo = TempDir::new().unwrap();
-        let local = transcript(claude.path(), "-home-user-app", "shared", local_age);
-        let remote = transcript(repo.path(), "-home-user-app", "shared", repo_age);
+        let machines = Machines::new();
+        let local = transcript(machines.local(), PROJECT, "shared", local_age);
+        let remote = transcript(&machines.stored(), PROJECT, "shared", repo_age);
+        machines.commit();
 
-        let plan = purge::plan(claude.path(), repo.path(), DEFAULT_RETENTION_DAYS).unwrap();
+        let plan = machines.plan(DEFAULT_RETENTION_DAYS);
         purge::apply(&plan).unwrap();
 
         assert!(plan.is_empty(), "local {local_age}d, repo {repo_age}d");
@@ -177,12 +228,12 @@ fn a_session_used_recently_elsewhere_is_not_old_here() {
 
 #[test]
 fn an_unreadable_copy_keeps_the_whole_session() {
-    let claude = TempDir::new().unwrap();
-    let repo = TempDir::new().unwrap();
-    let old = transcript(claude.path(), "-home-user-app", "half-written", 400);
-    let mid_write = write_transcript(repo.path(), "-home-user-app", "half-written", "{\"type\"");
+    let machines = Machines::new();
+    let old = transcript(machines.local(), PROJECT, "half-written", 400);
+    let mid_write = write_transcript(&machines.stored(), PROJECT, "half-written", "{\"type\"");
+    machines.commit();
 
-    let plan = purge::plan(claude.path(), repo.path(), DEFAULT_RETENTION_DAYS).unwrap();
+    let plan = machines.plan(DEFAULT_RETENTION_DAYS);
     purge::apply(&plan).unwrap();
 
     assert_eq!(plan.unreadable, 1);
@@ -193,14 +244,12 @@ fn an_unreadable_copy_keeps_the_whole_session() {
 
 #[test]
 fn a_sessions_companion_files_go_with_it() {
-    let claude = TempDir::new().unwrap();
-    let repo = TempDir::new().unwrap();
-    let old = transcript(claude.path(), "-home-user-app", "old-session", 400);
-    let project = old.parent().unwrap().to_path_buf();
-    let stopoffset = project.join("old-session.jsonl.stopoffset");
+    let machines = Machines::new();
+    let (old, _) = machines.pushed("old-session", 400);
+    let stopoffset = old.parent().unwrap().join("old-session.jsonl.stopoffset");
     fs::write(&stopoffset, "42").unwrap();
 
-    purge_with_window(claude.path(), repo.path(), DEFAULT_RETENTION_DAYS);
+    machines.purge(DEFAULT_RETENTION_DAYS);
 
     assert!(!old.exists());
     assert!(!stopoffset.exists());
@@ -208,13 +257,12 @@ fn a_sessions_companion_files_go_with_it() {
 
 #[test]
 fn a_shorter_window_purges_more() {
-    let claude = TempDir::new().unwrap();
-    let repo = TempDir::new().unwrap();
-    transcript(claude.path(), "-home-user-app", "a", 400);
-    transcript(claude.path(), "-home-user-app", "b", 200);
-    transcript(claude.path(), "-home-user-app", "c", 5);
+    let machines = Machines::new();
+    machines.pushed("a", 400);
+    machines.pushed("b", 200);
+    machines.pushed("c", 5);
 
-    let plan = purge::plan(claude.path(), repo.path(), 30).unwrap();
+    let plan = machines.plan(30);
 
     let purged: Vec<&str> = plan
         .targets
@@ -223,4 +271,108 @@ fn a_shorter_window_purges_more() {
         .collect();
     assert_eq!(purged, vec!["a", "b"], "oldest first, newest kept");
     assert_eq!(plan.oldest_age_days(), 400);
+}
+
+#[test]
+fn a_local_transcript_stays_until_the_last_commit_holds_every_entry() {
+    let machines = Machines::new();
+    let (local, stored) = machines.pushed("old-session", 400);
+    let local_entries = format!(
+        "{}{}",
+        fs::read_to_string(&local).unwrap(),
+        entry("old-session", "u2", 400)
+    );
+    fs::write(&local, &local_entries).unwrap();
+    fs::write(&stored, &local_entries).unwrap();
+
+    let plan = machines.plan(DEFAULT_RETENTION_DAYS);
+    purge::apply(&plan).unwrap();
+
+    assert!(
+        plan.is_empty(),
+        "u2 sits only in the uncommitted working copy"
+    );
+    assert_eq!(plan.unsynced, 1);
+    assert!(local.is_file());
+    assert!(stored.is_file());
+}
+
+struct SyncMachine {
+    _root: TempDir,
+    home: PathBuf,
+}
+
+impl SyncMachine {
+    fn new(sync_repo: &Path, filter: &FilterConfig) -> SyncMachine {
+        let root = TempDir::new().unwrap();
+        let home = root.path().join("home");
+        let config = root.path().join("cfg/claude-code-sync");
+        fs::create_dir_all(home.join(".claude/projects")).unwrap();
+        fs::create_dir_all(&config).unwrap();
+        let state = SyncState {
+            sync_repo_path: sync_repo.to_path_buf(),
+            has_remote: false,
+            is_cloned_repo: false,
+        };
+        fs::write(
+            config.join("state.json"),
+            serde_json::to_string_pretty(&state).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            config.join("config.toml"),
+            toml::to_string_pretty(filter).unwrap(),
+        )
+        .unwrap();
+        common::point_env_at(&home, &home.join(".claude"), &root.path().join("cfg"));
+        SyncMachine { _root: root, home }
+    }
+
+    fn projects(&self) -> PathBuf {
+        self.home.join(".claude/projects")
+    }
+}
+
+fn purging_filter(exclude_patterns: Vec<String>) -> FilterConfig {
+    FilterConfig {
+        exclude_patterns,
+        purge_after_sync: true,
+        purge_older_than_days: Some(DEFAULT_RETENTION_DAYS),
+        ..common::every_project_filter()
+    }
+}
+
+#[test]
+#[serial]
+fn sync_keeps_an_old_transcript_it_never_pushed() {
+    let _restore = EnvRestore::capture();
+    let machines = Machines::new();
+    let machine = SyncMachine::new(machines.repo.path(), &purging_filter(vec!["secret".into()]));
+    let excluded = claude_code_sync::project_map::encode_project_path(&machine.home.join("secret"));
+    let never_pushed = transcript(&machine.projects(), &excluded, "old-secret", 400);
+
+    sync_bidirectional(None, None, false, false, VerbosityLevel::Quiet).unwrap();
+
+    assert!(never_pushed.is_file(), "no commit ever held it");
+}
+
+#[test]
+#[serial]
+fn sync_skips_the_purge_while_the_sync_repo_has_uncommitted_changes() {
+    let _restore = EnvRestore::capture();
+    let machines = Machines::new();
+    let machine = SyncMachine::new(machines.repo.path(), &purging_filter(Vec::new()));
+    let local = transcript(&machine.projects(), PROJECT, "old-session", 400);
+    let stored = machines.stored().join(PROJECT).join("old-session.jsonl");
+    fs::create_dir_all(stored.parent().unwrap()).unwrap();
+    fs::copy(&local, &stored).unwrap();
+    machines.commit();
+    let uncommitted = transcript(&machines.stored(), PROJECT, "recent", 3);
+
+    sync_bidirectional(None, None, false, false, VerbosityLevel::Quiet).unwrap();
+
+    let repo = GitRepo::open(machines.repo.path()).unwrap();
+    assert!(!repo.has_changes().unwrap(), "the push committed them");
+    assert!(uncommitted.is_file());
+    assert!(local.is_file(), "the purge waits for the next sync");
 }
