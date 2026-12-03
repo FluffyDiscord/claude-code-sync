@@ -173,17 +173,18 @@ Claude Code keeps each conversation as a `.jsonl` file under `~/.claude/projects
 | Situation | What happens |
 |---|---|
 | Session only exists on one side | Copied to the other side |
-| Same session changed on both machines | Merged message by message: every message from both copies is kept, and an edited message keeps its newer version |
+| Same session changed on both machines | Your copy's lines stay exactly as written; messages only the other machine has are appended |
 | Merge fails (damaged file) in a terminal | You see why and pick `local`, `remote`, `both (remote saved as a copy)` or `details` |
-| Merge fails with no terminal | Local copy stays; the remote one is saved as `<session>-conflict-<YYYYMMDD-HHMMSS>.jsonl` next to it |
+| Merge fails with no terminal | Local copy stays; the remote one is saved as `<config dir>/conflicts/<project>/<session>-conflict-<YYYYMMDD-HHMMSS>.jsonl` |
 
-A remote version that's already saved as a `-conflict-` copy isn't saved again.
+A pull replaces a local transcript only when you pick `remote`. A remote version that's already saved as a `-conflict-` copy isn't saved again. Copies stay on this machine and never sync.
 
 Every conflict goes into a report: `claude-code-sync report`. Merge internals: [docs/architecture.md](docs/architecture.md).
 
 **Git-level conflicts.** When both machines pushed, the pull merges the two branches itself.
 
 - A file both changed only in date-times (`lastUpdated`, `modified: …`) keeps the later dates, no prompt.
+- A transcript one side deleted and the other changed keeps the side that still has it, no prompt.
 - Any other file both changed asks, per file: `remote`, `local`, `merge` (with a [merge tool](#external-merge-tool)) or `stop`.
 - `stop`, no terminal to ask in, or an unreachable remote → the merge is undone and the pull stops.
 
@@ -215,7 +216,7 @@ claude-code-sync config --disable-artifacts todos
 
 **Attachments** aren't a category. Images, PDFs and each project's `memory/` folder under `~/.claude/projects/` sync unless you set `--exclude-attachments`.
 
-A `.gitignore` inside a synced folder (say `~/.claude/skills/x/.gitignore`) keeps the files it matches out of the repo.
+A `.gitignore` inside a synced folder (say `~/.claude/skills/x/.gitignore`) keeps the files it matches out of the repo. A file the repo already holds stays there unchanged when a `.gitignore` starts matching it, and other machines keep their copy.
 
 ### Hooks run code
 
@@ -252,22 +253,26 @@ A pull refuses these paths even when the repo holds them. Every push also keeps 
 | Only the remote changed it | Takes the remote version |
 | Only this machine changed it | Keeps it; the next push sends it |
 | This machine deleted it (skills, agents, commands, rules, hooks) | Leaves it deleted; the next push removes it. Edited remotely → restores it |
-| The remote deleted it, this machine edited it | Keeps it and warns; the next push restores it |
+| The remote deleted it, this machine edited it (or can't tell) | Keeps it and warns; the next push restores it |
 | Both changed only its dates | Keeps the later dates |
 | Both changed it | Asks `remote` / `local` (plus `merge` with a [merge tool](#external-merge-tool)) in a terminal; otherwise keeps this machine's version and warns |
-| Never synced on this machine | Takes the remote version |
+| Never synced on this machine, missing here | Takes the remote version |
+| Never synced on this machine, differs here | Same as "Both changed it" |
 
 - Every file a pull overwrites or deletes is snapshotted first, and files it creates are recorded, so `undo pull` can put them back.
 - `pull --interactive` confirms each overwrite and each deletion.
-- `history.jsonl` is never overwritten: push and pull both merge the union of lines, so prompt history only grows. LFS-tracked copies still merge.
+- A file you edit while the pull runs keeps your version.
+- A push leaves a repo copy alone when only the other machine changed it since the last sync. The next pull brings it here.
+- `history.jsonl` is never overwritten: push and pull both merge the union of lines, so prompt history only grows.
 
 ### Memory indexes
 
-A project's `memory/MEMORY.md` merges by link target in both directions, like prompt history.
+A project's `memory/MEMORY.md` merges line by line against the version both machines last agreed on.
 
-- Your file keeps its headings, blank lines, prose and entry order.
-- Entries only the other side has are appended.
-- Only entry lines travel. A heading or note reaches the other machine only if your file created its copy.
+- Your edits win: a line you changed keeps your text.
+- The other machine's edits reach the lines you didn't touch, headings and prose included. A line it deleted goes, unless you edited it.
+- A line only the other side added lands after the line it follows there, so an entry stays in its section.
+- Before the first sync there's no agreed version: nothing is deleted, your text wins, and the other side's extra lines are added.
 
 ### Sync repository layout
 
@@ -306,14 +311,14 @@ Mapping a project syncs it right away. Each machine writes it back into its own 
 | Id already taken by another path | Refused. Use another id: `--map-project personal-app=/home/user/personal/app` |
 | Two ids encoding to one folder | Refused |
 | Move an id to a new path | `--unmap-project app --map-project app=/new/path` |
-| Repo already holds the project under its encoded path | The next push moves it into `projects/app/`; a file already in `projects/app/` wins |
+| Repo already holds the project under its encoded path | The next push moves it into `projects/app/`. When both folders hold a file: transcripts get the missing messages appended, `MEMORY.md` merges with the `projects/app/` lines winning, any other file is kept as `<name>.from-<encoded folder>.<ext>` |
 
 **Only mapped projects pull.** This machine's clone downloads only mapped projects, the folders of its own projects, and the shared artifacts. Other machines' projects never land here, so `purge` here prunes only those.
 
 **Push sends every transcript of this machine.** Unmapped projects go to the repo under their encoded path as a backup. Their project memory and attachments stay here.
 
 - Push skips a folder named after another machine's home (`-home-k-…` on a Mac, `C--Users-Admin-…` on Linux) unless it's mapped.
-- A repo copy with later messages than the local one is never replaced.
+- A push never drops lines from a repo transcript. When the repo copy has messages this machine lacks, only the new local messages are appended to it.
 
 **To sync every project instead:**
 
@@ -341,6 +346,7 @@ Delete a file in `skills`, `agents`, `commands`, `rules`, `hooks` or a project's
 | Category missing from the repo | Skipped on pull, so an old branch doesn't read as "all deleted" |
 
 - Deleting a category's last file still propagates.
+- A file the other machine changed since the last sync stays in the repo, even when you deleted it here.
 - Deleted files are snapshotted: `undo pull` brings them back, and `pull --interactive` asks first.
 - `undo push` resets this machine's record for the repo; the next sync rebuilds it.
 
@@ -358,7 +364,7 @@ Sets up the sync repository. With no flags it reads an [init file](#non-interact
 claude-code-sync init --remote git@github.com:you/claude-history.git                    # clone into <config dir>/repo
 claude-code-sync init --clone --local ~/claude-sync --remote git@github.com:you/claude-history.git
 claude-code-sync init --local ~/claude-sync                                              # new or existing local repo
-claude-code-sync init --local ~/claude-sync --remote git@github.com:you/claude-history.git  # new local repo, adds the remote
+claude-code-sync init --local ~/claude-sync --remote git@github.com:you/claude-history.git  # new local repo, adds the remote and takes its branch name
 claude-code-sync init --config ./init.toml
 ```
 
@@ -427,7 +433,7 @@ claude-code-sync pull --fetch-remote false
 | `-b, --branch <BRANCH>` | current | Branch to pull |
 | `-i, --interactive` | off | Preview, and confirm each overwritten or deleted file |
 
-> `pull --interactive` asks `Pull?` after it has already merged the remote into the sync repo. Answering no leaves `~/.claude` untouched, but the sync repo stays merged.
+> Answering no to `Pull?` resets the sync repo to where it was before the pull and leaves `~/.claude` untouched. Under `sync`, the push is skipped too.
 
 ### `status`
 
@@ -451,7 +457,7 @@ claude-code-sync config --show
 claude-code-sync config --interactive      # pick a setting to change
 claude-code-sync config --wizard           # step through every setting
 claude-code-sync config --exclude-projects "*test*,*temp*"
-claude-code-sync config --enable-lfs true --lfs-patterns "*.jsonl,*.png"
+claude-code-sync config --enable-lfs true --lfs-patterns "*.png,*.pdf"
 ```
 
 | Option | Config key |
@@ -507,10 +513,11 @@ claude-code-sync config --purge-after-sync true
 
 - A transcript's age is its last message, not the file date: a conversation pulled today is still as old as it was.
 - A transcript with no readable timestamp is never purged.
+- A session goes only when the sync repo's last commit holds every entry of its local transcripts, subagent transcripts included. Anything not pushed yet stays until a push commits it.
 - Each removal takes the session's `subagents/` and `tool-results/` folders and any superseded or orphaned copies with it.
 - `purge` commits the removal on its own and doesn't push it; the next `push` or `sync` sends it. With `purge_after_sync`, the removal lands in the push commit.
 - Git history keeps the purged files until you rewrite it.
-- The sync repo must have no uncommitted changes; run `push` first.
+- `purge` needs a sync repo with no uncommitted changes; run `push` first. With uncommitted changes, `purge_after_sync` skips the purge and the next sync runs it.
 
 ### `report`
 
@@ -557,10 +564,10 @@ claude-code-sync undo push
 
 | Subcommand | Effect |
 |---|---|
-| `pull` | Restores every file the pull changed or deleted and removes the files it created: transcripts, `-conflict-` copies and artifacts |
+| `pull` | Takes the newest pull that has a snapshot (a pull that wrote nothing has none). Restores every file it changed or deleted and removes the files it created: transcripts, `-conflict-` copies and artifacts |
 | `push` | Moves the sync repo back to the commit before the push (`git reset --soft`); the pushed files stay staged |
 
-> A file you've edited since the pull stays as it is, with a message. A pull that fails halfway is undone the same way.
+> A file you've edited or recreated since the pull stays as it is, with a message. A pull that fails halfway is undone the same way.
 
 - `--preview` shows what would be restored, deleted and kept, then stops.
 - A successful undo deletes its snapshot and updates the history. A failed one keeps both, so you can run it again.
@@ -568,7 +575,7 @@ claude-code-sync undo push
 
 ### `history`
 
-Lists past pulls and pushes: type, time, branch, conversations affected, added / modified / conflict / unchanged counts, and whether undo is available. The last 5 operations are kept.
+Lists past pulls and pushes: type, time, branch, conversations affected, added / modified / conflict / unchanged counts, and whether undo is available. The last 20 pulls and 20 pushes are kept. The next pull or push renames an unreadable history file to `operation-history.json.corrupt-<time>` and starts a new one.
 
 ```bash
 claude-code-sync history list
@@ -649,7 +656,7 @@ exclude_patterns = []
 max_file_size_bytes = 10485760
 exclude_attachments = false
 enable_lfs = false
-lfs_patterns = ["*.jsonl"]
+lfs_patterns = []
 sync_subdirectory = "projects"
 use_project_name_only = false
 mapped_projects_only = true
@@ -679,12 +686,12 @@ prompt_history = false
 | Option | Default | Meaning |
 |---|---|---|
 | `exclude_older_than_days` | unset | Skip files not modified in this many days |
-| `include_patterns` | `[]` | Sync only paths matching one; `*` wildcard, no `*` = substring |
-| `exclude_patterns` | `[]` | Skip paths matching one |
+| `include_patterns` | `[]` | Sync only transcripts whose `<project folder>/<file>` matches one; `*` wildcard, no `*` = substring |
+| `exclude_patterns` | `[]` | Skip transcripts whose `<project folder>/<file>` matches one |
 | `max_file_size_bytes` | `10485760` (10 MB) | Skip larger files; `0` → warning, 10 MB used |
 | `exclude_attachments` | `false` | `.jsonl` transcripts only |
 | `enable_lfs` | `false` | Store `lfs_patterns` in [Git LFS](#git-lfs) |
-| `lfs_patterns` | `["*.jsonl"]` | Files LFS tracks |
+| `lfs_patterns` | `[]` | Files LFS tracks; patterns ending in `.jsonl` are skipped |
 | `sync_subdirectory` | `"projects"` | Repo folder for transcripts; must stay inside the repo, `artifacts` is reserved |
 | `use_project_name_only` | `false` | Unmapped projects stored under their folder name |
 | `mapped_projects_only` | `true` | Pull only [mapped projects](#project-map) |
@@ -696,6 +703,8 @@ prompt_history = false
 | `[sync_artifacts]` | all `false` | [Artifact categories](#artifact-sync) |
 | `[project_map]` | empty | `id = "/absolute/path"` |
 
+Include and exclude patterns see the path below `~/.claude/projects`, like `-home-user-work-app/<session>.jsonl`. An absolute path never matches. A mapped project matches by this machine's folder name on push and pull alike.
+
 `max_file_size_bytes` has no flag. Set it in MB under `config --interactive`, or edit the file.
 
 ### Git LFS
@@ -704,7 +713,13 @@ prompt_history = false
 claude-code-sync config --enable-lfs true
 ```
 
+```bash
+claude-code-sync config --lfs-patterns "*.png,*.pdf"
+```
+
 The next push runs `git lfs install --local` in the sync repo and writes the patterns to `.gitattributes`. Install `git-lfs` first (`brew install git-lfs`, `apt install git-lfs`, or [git-lfs.com](https://git-lfs.com) on Windows).
+
+`lfs_patterns` starts empty. Transcripts and prompt history never go to LFS, so appends from two machines merge line by line: a pattern ending in `.jsonl` is skipped with a warning, and the next pull or push removes an older `*.jsonl filter=lfs` rule from `.gitattributes`.
 
 ### Files and directories
 
@@ -722,8 +737,9 @@ It holds:
 | `config.toml` | [Configuration](#configuration) |
 | `state.json` | Sync repo path and remote |
 | `repo/` | Default clone location |
-| `operation-history.json` | Last 5 pulls and pushes |
+| `operation-history.json` | Last 20 pulls and 20 pushes |
 | `snapshots/` | Undo snapshots |
+| `conflicts/` | Remote copies of transcripts that wouldn't merge |
 | `latest-conflict-report.json` | Last conflict report |
 | `claude-code-sync.log` | One startup line per run |
 | `session-summaries.json` | Transcript summary cache |
@@ -761,7 +777,7 @@ Cron, every night at 2:00:
 Without a terminal nothing can ask you:
 
 - An artifact both machines changed keeps this machine's version and warns.
-- A transcript that won't merge keeps the local copy and saves the remote one beside it.
+- A transcript that won't merge keeps the local copy and saves the remote one under `<config dir>/conflicts/`.
 - A git-level conflict stops the pull.
 
 Add `CLAUDE_CODE_SYNC_NO_UPDATE=1` to stay on one version.
