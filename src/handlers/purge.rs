@@ -34,7 +34,7 @@ pub fn handle_purge(older_than_days: Option<u32>, dry_run: bool, assume_yes: boo
     purge::ensure_nothing_uncommitted(&repo)?;
 
     let report = purge::apply(&plan)?;
-    let committed = purge::commit_removals(&repo, &plan);
+    let committed = purge::commit_removals(&repo, &plan, &report);
     report_outcome(&report, matches!(committed, Ok(true)));
     committed?;
     Ok(())
@@ -171,6 +171,14 @@ fn report_outcome(report: &PurgeReport, committed: bool) {
         println!(
             "    {}",
             "Committed in the sync repository; push to share the removal".dimmed()
+        );
+    }
+    if !report.changed.is_empty() {
+        println!(
+            "  {} Kept {} sessions that changed after the check; the next purge checks them again: {}",
+            "!".yellow(),
+            report.changed.len(),
+            report.changed.join(", ")
         );
     }
     for failure in &report.failures {
