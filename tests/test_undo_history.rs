@@ -173,9 +173,12 @@ fn undo_keeps_a_line_a_live_session_wrote_between_the_snapshot_and_the_merge() {
 fn undo_removes_the_pulled_lines_and_keeps_lines_written_after_the_pull() {
     let dir = TempDir::new().unwrap();
     let local = dir.path().join("session.jsonl");
+    let remote = dir.path().join("remote.jsonl");
     fs::write(&local, transcript(&["a", "b"])).unwrap();
+    fs::write(&remote, transcript(&["a", "b", "r1", "r2"])).unwrap();
 
     let mut snapshot = Snapshot::create(OperationType::Pull, vec![&local], None).unwrap();
+    snapshot.record_remote_transcript(&local, &remote).unwrap();
     append(&local, &transcript(&["r1", "r2"]));
     snapshot.record_pull_result(Vec::<String>::new()).unwrap();
     append(&local, &transcript_line("after"));
@@ -187,6 +190,40 @@ fn undo_removes_the_pulled_lines_and_keeps_lines_written_after_the_pull() {
         transcript(&["a", "b", "after"])
     );
     assert!(snapshot.list_files_changed_since_pull().is_empty());
+}
+
+fn prompt(text: &str) -> String {
+    format!("{{\"display\":\"{text}\",\"pastedContents\":{{}},\"timestamp\":1764800000000,\"project\":\"/work\"}}\n")
+}
+
+#[test]
+fn undo_keeps_history_prompts_typed_during_the_pull() {
+    let dir = TempDir::new().unwrap();
+    let history = dir.path().join("history.jsonl");
+    fs::write(&history, prompt("before")).unwrap();
+
+    let mut snapshot = Snapshot::create(OperationType::Pull, vec![&history], None).unwrap();
+    append(&history, &prompt("typed during the pull"));
+    append(&history, &prompt("pulled from another machine"));
+    snapshot.record_pull_result(Vec::<String>::new()).unwrap();
+    append(&history, &prompt("typed after the pull"));
+
+    snapshot.restore_with_base(Some(dir.path())).unwrap();
+
+    assert_eq!(
+        fs::read_to_string(&history).unwrap(),
+        [
+            prompt("before"),
+            prompt("typed during the pull"),
+            prompt("pulled from another machine"),
+            prompt("typed after the pull"),
+        ]
+        .concat()
+    );
+    assert_eq!(
+        snapshot.list_files_changed_since_pull(),
+        vec![history.to_string_lossy().to_string()]
+    );
 }
 
 #[test]

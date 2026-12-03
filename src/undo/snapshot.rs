@@ -156,9 +156,7 @@ impl Snapshot {
         for path in saved_paths {
             match read_if_present(&path)? {
                 Some(content) => {
-                    if lines::is_transcript(&path) {
-                        self.record_lines_added_by_pull(&path, &content);
-                    }
+                    self.record_lines_added_by_pull(&path, &content);
                     self.written_hashes.insert(path, hash_content(&content));
                 }
                 None => self.absent_after_operation.push(path),
@@ -175,12 +173,14 @@ impl Snapshot {
     }
 
     fn record_lines_added_by_pull(&mut self, path: &str, after_pull: &[u8]) {
+        let Some(remote) = self.remote_lines.get(path) else {
+            return;
+        };
         let before_pull = lines::identities(&self.files[path]);
-        let remote = self.remote_lines.get(path);
         let mut added: Vec<String> = lines::identities(after_pull)
             .into_iter()
             .filter(|identity| !before_pull.contains(identity))
-            .filter(|identity| remote.is_none_or(|remote| remote.contains(identity)))
+            .filter(|identity| remote.contains(identity))
             .collect();
         added.sort();
         self.lines_added_by_pull.insert(path.to_string(), added);
