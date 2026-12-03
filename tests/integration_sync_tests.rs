@@ -483,12 +483,16 @@ fn a_session_id_shared_by_two_projects_is_not_a_conflict() {
 }
 
 #[test]
+#[serial_test::serial]
 fn test_conflict_handling() {
     use claude_code_sync::conflict::ConflictDetector;
 
     let machine1_dir = TempDir::new().unwrap();
     let machine2_dir = TempDir::new().unwrap();
     let sync_repo_dir = TempDir::new().unwrap();
+    let config_dir = TempDir::new().unwrap();
+    let _restore = common::EnvRestore::capture();
+    common::point_env_at(machine2_dir.path(), machine2_dir.path(), config_dir.path());
 
     let m1_projects = machine1_dir.path().join("projects");
     let m2_projects = machine2_dir.path().join("projects");
@@ -567,9 +571,13 @@ fn test_conflict_handling() {
     assert!(renamed.to_string_lossy().contains("conflict-"));
     assert!(renamed.to_string_lossy().contains(".jsonl"));
     assert_eq!(
-        renamed.parent(),
-        m2_file.parent(),
-        "Remote copy must land next to the local transcript"
+        renamed.parent().unwrap(),
+        config_dir.path().join("claude-code-sync/conflicts/test"),
+        "Remote copy must land in the tool's own conflicts folder for the project"
+    );
+    assert!(
+        !renamed.starts_with(&m2_projects),
+        "Remote copy must stay out of the Claude projects folder, or push syncs it"
     );
     assert!(
         !renamed.starts_with(&sync_projects),
@@ -880,9 +888,11 @@ fn transcript(session_id: &str, uuids: &[&str]) -> String {
         .collect()
 }
 
-fn conflict_copies(project_dir: &Path) -> Vec<PathBuf> {
-    fs::read_dir(project_dir)
-        .unwrap()
+fn conflict_copies(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
         .map(|entry| entry.unwrap().path())
         .filter(|path| path.to_string_lossy().contains("-conflict-"))
         .collect()
@@ -951,8 +961,14 @@ fn test_keep_both_saves_each_projects_own_remote_copy_once() {
 
     pull_history(false, None, false, VerbosityLevel::Quiet).unwrap();
 
+    let conflicts_dir = config.join("claude-code-sync/conflicts");
     for (project, remote_uuids) in projects {
-        let copies = conflict_copies(&claude.join("projects").join(project));
+        let left_in_projects = conflict_copies(&claude.join("projects").join(project));
+        assert!(
+            left_in_projects.is_empty(),
+            "{project}: a copy in the Claude projects folder gets pushed: {left_in_projects:?}"
+        );
+        let copies = conflict_copies(&conflicts_dir.join(project));
         assert_eq!(copies.len(), 1, "{project}: {copies:?}");
         assert_eq!(
             fs::read_to_string(&copies[0]).unwrap(),
@@ -972,6 +988,7 @@ fn test_keep_both_saves_each_projects_own_remote_copy_once() {
         .map(|summary| {
             let project = Path::new(&summary.project_path)
                 .parent()
+                .and_then(Path::file_name)
                 .unwrap()
                 .to_string_lossy()
                 .to_string();
@@ -992,7 +1009,7 @@ fn test_keep_both_saves_each_projects_own_remote_copy_once() {
     pull_history(false, None, false, VerbosityLevel::Quiet).unwrap();
 
     for (project, _) in projects {
-        let copies = conflict_copies(&claude.join("projects").join(project));
+        let copies = conflict_copies(&conflicts_dir.join(project));
         assert_eq!(
             copies.len(),
             1,

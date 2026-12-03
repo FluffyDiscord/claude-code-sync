@@ -381,6 +381,8 @@ fn discovery_reports_the_transcripts_the_filter_dropped() {
     write_transcript(&oversized, PARENT_SESSION_ID, &"x".repeat(500));
     let excluded = project.join("secret.jsonl");
     write_transcript(&excluded, PARENT_SESSION_ID, "secret");
+    let keep_both_copy = project.join("s-conflict-20250101-000000.jsonl");
+    write_transcript(&keep_both_copy, PARENT_SESSION_ID, "copy");
     filter.max_file_size_bytes = fs::metadata(&kept).unwrap().len() + 100;
     filter.exclude_patterns = vec!["secret".to_string()];
 

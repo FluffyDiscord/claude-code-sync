@@ -24,7 +24,7 @@ impl Machine {
     fn new(sync_repo: &Path) -> Machine {
         let root = TempDir::new().unwrap();
         let home = root.path().join("home");
-        let config = root.path().join("cfg");
+        let config = home.join(".config");
         fs::create_dir_all(home.join(".claude")).unwrap();
         fs::create_dir_all(config.join("claude-code-sync")).unwrap();
 
@@ -278,12 +278,20 @@ fn test_undo_pull_removes_the_remote_copy_saved_beside_a_conflict() {
     let unmergeable = fs::read(&local).unwrap();
 
     pull_history(false, None, false, VerbosityLevel::Quiet).unwrap();
-    let copies: Vec<PathBuf> = fs::read_dir(local.parent().unwrap())
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| path.to_string_lossy().contains("-conflict-"))
-        .collect();
-    assert_eq!(copies.len(), 1, "the pull saves the remote copy beside");
+    let copies: Vec<PathBuf> = fs::read_dir(
+        machine
+            .config
+            .join("claude-code-sync/conflicts/-home-user-webapp"),
+    )
+    .unwrap()
+    .map(|entry| entry.unwrap().path())
+    .filter(|path| path.to_string_lossy().contains("-conflict-"))
+    .collect();
+    assert_eq!(
+        copies.len(),
+        1,
+        "the pull saves the remote copy in the tool's conflicts folder"
+    );
 
     let undo = claude_code_sync::undo::undo_pull(None, Some(&machine.home));
 
