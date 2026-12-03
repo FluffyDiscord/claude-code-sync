@@ -963,6 +963,18 @@ impl PullPlan {
             && self.deletes.is_empty()
     }
 
+    pub fn line_merged_remote_copies(&self) -> Result<Vec<(PathBuf, Vec<u8>)>> {
+        self.unions
+            .iter()
+            .filter(|write| descriptor(write.category).merge == MergeStrategy::UnionJsonl)
+            .map(|write| {
+                let rendered =
+                    machine_bytes(descriptor(write.category), &self.tokens, &write.repo_path)?;
+                Ok((write.local_path.clone(), rendered))
+            })
+            .collect()
+    }
+
     pub fn paths_to_snapshot(&self) -> Vec<PathBuf> {
         let record = tracked::record_path(&self.claude_dir);
         self.overwrites

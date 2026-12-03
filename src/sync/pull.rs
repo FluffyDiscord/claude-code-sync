@@ -487,6 +487,9 @@ pub(crate) fn pull_history_confirmed_by(
                 .snapshot
                 .record_remote_transcript(&conflict.local_file, &conflict.remote_file)?;
         }
+        for (local_file, remote) in artifact_plan.line_merged_remote_copies()? {
+            saved.snapshot.record_remote_lines(&local_file, &remote);
+        }
         Some(saved)
     } else {
         println!("  {} No conflicts - skipping snapshot", "✓".green());

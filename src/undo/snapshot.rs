@@ -141,11 +141,15 @@ impl Snapshot {
     ) -> Result<()> {
         let remote = fs::read(remote_file)
             .with_context(|| format!("Failed to read {}", remote_file.display()))?;
+        self.record_remote_lines(local_file, &remote);
+        Ok(())
+    }
+
+    pub fn record_remote_lines(&mut self, local_file: &Path, remote: &[u8]) {
         self.remote_lines.insert(
             local_file.to_string_lossy().to_string(),
-            lines::identities(&remote),
+            lines::identities(remote),
         );
-        Ok(())
     }
 
     pub fn record_pull_result<I>(&mut self, created_paths: I) -> Result<()>

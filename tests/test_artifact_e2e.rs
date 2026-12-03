@@ -649,6 +649,43 @@ fn test_full_pipeline_sync_converges_prompt_history() {
 
 #[test]
 #[serial]
+fn test_undo_pull_removes_pulled_prompts_and_keeps_prompts_typed_since() {
+    let _restore = EnvRestore::capture();
+    let repo = TempDir::new().unwrap();
+    init_git_repo(repo.path());
+
+    let machine_b = Machine::new(repo.path());
+    machine_b.activate();
+    seed_full_claude_home(&machine_b.claude());
+    fs::write(
+        machine_b.claude().join("history.jsonl"),
+        history_line(2000, "from B"),
+    )
+    .unwrap();
+    push_history(Some("B"), false, None, false, false, VerbosityLevel::Quiet).unwrap();
+
+    let machine_a = Machine::new(repo.path());
+    machine_a.activate();
+    let a_history = machine_a.claude().join("history.jsonl");
+    fs::write(&a_history, history_line(1000, "from A")).unwrap();
+    pull_history(false, None, false, VerbosityLevel::Quiet).unwrap();
+    assert!(fs::read_to_string(&a_history).unwrap().contains("from B"));
+    let typed_since = history_line(3000, "typed since the pull");
+    let mut after_pull = fs::read_to_string(&a_history).unwrap();
+    after_pull.push_str(&typed_since);
+    fs::write(&a_history, &after_pull).unwrap();
+
+    claude_code_sync::undo::undo_pull(None, Some(&machine_a.home)).unwrap();
+
+    assert_eq!(
+        fs::read_to_string(&a_history).unwrap(),
+        format!("{}{typed_since}", history_line(1000, "from A")),
+        "undo removes the pulled prompt and keeps every prompt typed here"
+    );
+}
+
+#[test]
+#[serial]
 fn test_sync_keeps_local_edits_and_deletions_made_since_the_last_sync() {
     let _restore = EnvRestore::capture();
     let repo = TempDir::new().unwrap();
