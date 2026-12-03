@@ -69,39 +69,6 @@ fn test_multi_repo_state_serialization() -> Result<()> {
 
 #[test]
 #[serial]
-fn test_v1_to_v2_migration() -> Result<()> {
-    let env = ConfigEnv::new();
-
-    let state_path = env.write_state_json(
-        r#"{
-        "sync_repo_path": "/tmp/legacy-repo",
-        "has_remote": true,
-        "is_cloned_repo": false
-    }"#,
-    );
-
-    let multi_state = MultiRepoState::load()?;
-
-    assert_eq!(multi_state.version, 2);
-    assert_eq!(multi_state.active_repo, "default");
-
-    let default_repo = multi_state.repos.get("default").unwrap();
-    assert_eq!(
-        default_repo.sync_repo_path,
-        PathBuf::from("/tmp/legacy-repo")
-    );
-    assert!(default_repo.has_remote);
-    assert!(!default_repo.is_cloned_repo);
-
-    let content = std::fs::read_to_string(&state_path)?;
-    assert!(content.contains("\"version\": 2"));
-    assert!(content.contains("\"active_repo\": \"default\""));
-
-    Ok(())
-}
-
-#[test]
-#[serial]
 fn test_sync_state_loads_v2_format() -> Result<()> {
     let env = ConfigEnv::new();
 

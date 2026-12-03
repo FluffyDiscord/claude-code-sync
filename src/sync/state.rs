@@ -1,51 +1,39 @@
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+const STATE_VERSION: u32 = 2;
+
+const DEFAULT_REPO_NAME: &str = "default";
+
+#[derive(Debug)]
 pub struct SyncState {
     pub sync_repo_path: PathBuf,
 
     pub has_remote: bool,
 
-    #[serde(default)]
     pub is_cloned_repo: bool,
 }
 
 impl SyncState {
     pub fn load() -> Result<Self> {
-        let state_path = Self::state_file_path()?;
+        let multi_state = MultiRepoState::load()?;
+        let active = multi_state
+            .repos
+            .get(&multi_state.active_repo)
+            .ok_or_else(|| {
+                anyhow!(
+                    "Active repository '{}' not found in state",
+                    multi_state.active_repo
+                )
+            })?;
 
-        if !state_path.exists() {
-            return Err(anyhow!(
-                "Sync not initialized. Run 'claude-code-sync init' first."
-            ));
-        }
-
-        let content = fs::read_to_string(&state_path).context("Failed to read sync state")?;
-
-        if let Ok(multi_state) = serde_json::from_str::<MultiRepoState>(&content) {
-            if multi_state.version >= 2 {
-                if let Some(active) = multi_state.repos.get(&multi_state.active_repo) {
-                    return Ok(SyncState {
-                        sync_repo_path: active.sync_repo_path.clone(),
-                        has_remote: active.has_remote,
-                        is_cloned_repo: active.is_cloned_repo,
-                    });
-                } else {
-                    return Err(anyhow!(
-                        "Active repository '{}' not found in state",
-                        multi_state.active_repo
-                    ));
-                }
-            }
-        }
-
-        let state: SyncState =
-            serde_json::from_str(&content).context("Failed to parse sync state")?;
-
-        Ok(state)
+        Ok(SyncState {
+            sync_repo_path: active.sync_repo_path.clone(),
+            has_remote: active.has_remote,
+            is_cloned_repo: active.is_cloned_repo,
+        })
     }
 
     fn state_file_path() -> Result<PathBuf> {
@@ -82,10 +70,34 @@ pub struct MultiRepoState {
 }
 
 fn default_version() -> u32 {
-    2
+    STATE_VERSION
+}
+
+fn describe_unsupported_state(state_path: &Path) -> String {
+    format!(
+        "Unsupported sync state format in {}. Run 'claude-code-sync init' to set up sync again.",
+        state_path.display()
+    )
 }
 
 impl MultiRepoState {
+    pub fn new_default_repo(sync_repo_path: PathBuf, has_remote: bool) -> Self {
+        let repo_config = RepoConfig {
+            name: DEFAULT_REPO_NAME.to_string(),
+            sync_repo_path,
+            has_remote,
+            is_cloned_repo: false,
+            remote_url: None,
+            description: None,
+        };
+
+        MultiRepoState {
+            version: STATE_VERSION,
+            active_repo: DEFAULT_REPO_NAME.to_string(),
+            repos: HashMap::from([(DEFAULT_REPO_NAME.to_string(), repo_config)]),
+        }
+    }
+
     pub fn load() -> Result<Self> {
         let state_path = SyncState::state_file_path()?;
 
@@ -97,49 +109,23 @@ impl MultiRepoState {
 
         let content = fs::read_to_string(&state_path).context("Failed to read sync state")?;
 
-        if let Ok(state) = serde_json::from_str::<MultiRepoState>(&content) {
-            if state.version >= 2 {
-                return Ok(state);
-            }
+        let state: MultiRepoState = serde_json::from_str(&content)
+            .with_context(|| describe_unsupported_state(&state_path))?;
+
+        if state.version < STATE_VERSION {
+            bail!(describe_unsupported_state(&state_path));
         }
 
-        let legacy: SyncState = serde_json::from_str(&content)
-            .context("Failed to parse sync state (neither v1 nor v2 format)")?;
-
-        let migrated = Self::migrate_from_v1(legacy)?;
-
-        migrated.save()?;
-
-        log::info!("Migrated state.json from v1 to v2 format");
-
-        Ok(migrated)
-    }
-
-    fn migrate_from_v1(legacy: SyncState) -> Result<Self> {
-        let repo_name = "default".to_string();
-
-        let repo_config = RepoConfig {
-            name: repo_name.clone(),
-            sync_repo_path: legacy.sync_repo_path,
-            has_remote: legacy.has_remote,
-            is_cloned_repo: legacy.is_cloned_repo,
-            remote_url: None,
-            description: Some("Migrated from single-repo configuration".to_string()),
-        };
-
-        let mut repos = HashMap::new();
-        repos.insert(repo_name.clone(), repo_config);
-
-        Ok(MultiRepoState {
-            version: 2,
-            active_repo: repo_name,
-            repos,
-        })
+        Ok(state)
     }
 
     pub fn save(&self) -> Result<()> {
         let state_path = SyncState::state_file_path()?;
 
+        self.save_to(&state_path)
+    }
+
+    pub fn save_to(&self, state_path: &Path) -> Result<()> {
         if let Some(parent) = state_path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -147,7 +133,7 @@ impl MultiRepoState {
         let content =
             serde_json::to_string_pretty(self).context("Failed to serialize multi-repo state")?;
 
-        fs::write(&state_path, content).context("Failed to write multi-repo state")?;
+        fs::write(state_path, content).context("Failed to write multi-repo state")?;
 
         Ok(())
     }

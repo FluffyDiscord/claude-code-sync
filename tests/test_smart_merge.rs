@@ -184,7 +184,7 @@ fn test_non_overlapping_additions() {
 
 #[test]
 fn test_real_conversation_data() {
-    let test_file = "data/-tmp-test1/4dd02356-9e88-4c94-a858-20da56e2c0d3.jsonl";
+    let test_file = "tests/fixtures/data/-tmp-test1/4dd02356-9e88-4c94-a858-20da56e2c0d3.jsonl";
 
     if !std::path::Path::new(test_file).exists() {
         println!("Skipping test - test data not found");

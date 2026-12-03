@@ -3,7 +3,6 @@ use colored::Colorize;
 use inquire::Confirm;
 use std::fs;
 
-use crate::history::OperationType;
 use crate::interactive_conflict;
 use crate::undo;
 
@@ -21,7 +20,7 @@ pub fn handle_cleanup_snapshots(
             println!("{}", "Cleaning up old snapshots...".cyan().bold());
         }
         println!(
-            "  Keeping: last {} snapshots per type OR last {} days",
+            "  Keeping: last {} snapshots OR last {} days",
             max_count, max_age_days
         );
         println!();
@@ -45,7 +44,7 @@ pub fn handle_cleanup_snapshots(
     }
 
     let config = undo::SnapshotCleanupConfig {
-        max_count_per_type: max_count,
+        max_count,
         max_age_days,
     };
 
@@ -91,8 +90,7 @@ fn show_snapshot_details(
         return Ok(());
     }
 
-    let mut pull_snapshots: Vec<(std::path::PathBuf, time::OffsetDateTime, u64)> = Vec::new();
-    let mut push_snapshots: Vec<(std::path::PathBuf, time::OffsetDateTime, u64)> = Vec::new();
+    let mut snapshots: Vec<(std::path::PathBuf, time::OffsetDateTime, u64)> = Vec::new();
 
     for entry in fs::read_dir(&snapshots_dir)? {
         let entry = entry?;
@@ -107,20 +105,12 @@ fn show_snapshot_details(
 
         if let Ok(content) = fs::read_to_string(&path) {
             if let Ok(snapshot) = serde_json::from_str::<undo::Snapshot>(&content) {
-                match snapshot.operation_type {
-                    OperationType::Pull => {
-                        pull_snapshots.push((path, snapshot.timestamp, file_size))
-                    }
-                    OperationType::Push => {
-                        push_snapshots.push((path, snapshot.timestamp, file_size))
-                    }
-                }
+                snapshots.push((path, snapshot.timestamp, file_size));
             }
         }
     }
 
-    pull_snapshots.sort_by_key(|s| std::cmp::Reverse(s.1));
-    push_snapshots.sort_by_key(|s| std::cmp::Reverse(s.1));
+    snapshots.sort_by_key(|s| std::cmp::Reverse(s.1));
 
     let now = time::OffsetDateTime::now_utc();
     let age_threshold = now - time::Duration::days(max_age_days);
@@ -130,23 +120,23 @@ fn show_snapshot_details(
 
     println!(
         "\n{} ({} total)",
-        "Pull Snapshots:".bold().green(),
-        pull_snapshots.len()
+        "Snapshots:".bold().green(),
+        snapshots.len()
     );
-    let mut pull_keep_count = 0;
-    let mut pull_delete_count = 0;
-    let mut pull_total_size = 0u64;
+    let mut keep_count = 0;
+    let mut delete_count = 0;
+    let mut total_size = 0u64;
 
-    for (idx, (path, timestamp, size)) in pull_snapshots.iter().enumerate() {
-        pull_total_size += size;
+    for (idx, (path, timestamp, size)) in snapshots.iter().enumerate() {
+        total_size += size;
         let within_count_limit = idx < max_count;
         let within_age_limit = *timestamp >= age_threshold;
         let will_keep = within_count_limit || within_age_limit;
 
         if will_keep {
-            pull_keep_count += 1;
+            keep_count += 1;
         } else {
-            pull_delete_count += 1;
+            delete_count += 1;
         }
 
         if verbosity == crate::VerbosityLevel::Verbose {
@@ -172,80 +162,24 @@ fn show_snapshot_details(
     if verbosity != crate::VerbosityLevel::Verbose {
         println!(
             "  {} to keep, {} to delete ({:.1} KB total)",
-            pull_keep_count.to_string().green(),
-            pull_delete_count.to_string().red(),
-            pull_total_size as f64 / 1024.0
-        );
-    }
-
-    println!(
-        "\n{} ({} total)",
-        "Push Snapshots:".bold().blue(),
-        push_snapshots.len()
-    );
-    let mut push_keep_count = 0;
-    let mut push_delete_count = 0;
-    let mut push_total_size = 0u64;
-
-    for (idx, (path, timestamp, size)) in push_snapshots.iter().enumerate() {
-        push_total_size += size;
-        let within_count_limit = idx < max_count;
-        let within_age_limit = *timestamp >= age_threshold;
-        let will_keep = within_count_limit || within_age_limit;
-
-        if will_keep {
-            push_keep_count += 1;
-        } else {
-            push_delete_count += 1;
-        }
-
-        if verbosity == crate::VerbosityLevel::Verbose {
-            let status = if will_keep {
-                "KEEP".green()
-            } else {
-                "DELETE".red()
-            };
-
-            let age = now - *timestamp;
-            let days = age.whole_days();
-
-            println!(
-                "  [{}] {} - {} days old - {:.1} KB",
-                status,
-                path.file_name().unwrap().to_string_lossy().dimmed(),
-                days,
-                *size as f64 / 1024.0
-            );
-        }
-    }
-
-    if verbosity != crate::VerbosityLevel::Verbose {
-        println!(
-            "  {} to keep, {} to delete ({:.1} KB total)",
-            push_keep_count.to_string().green(),
-            push_delete_count.to_string().red(),
-            push_total_size as f64 / 1024.0
+            keep_count.to_string().green(),
+            delete_count.to_string().red(),
+            total_size as f64 / 1024.0
         );
     }
 
     println!("\n{}", "Summary:".bold());
-    let total_keep = pull_keep_count + push_keep_count;
-    let total_delete = pull_delete_count + push_delete_count;
-    let total_size = (pull_total_size + push_total_size) as f64 / (1024.0 * 1024.0);
-
+    println!("  {} Total snapshots: {}", "•".cyan(), snapshots.len());
+    println!("  {} Will keep: {}", "•".green(), keep_count);
+    println!("  {} Will delete: {}", "•".red(), delete_count);
     println!(
-        "  {} Total snapshots: {}",
+        "  {} Total disk space: {:.2} MB",
         "•".cyan(),
-        (pull_snapshots.len() + push_snapshots.len())
+        total_size as f64 / (1024.0 * 1024.0)
     );
-    println!("  {} Will keep: {}", "•".green(), total_keep);
-    println!("  {} Will delete: {}", "•".red(), total_delete);
-    println!("  {} Total disk space: {:.2} MB", "•".cyan(), total_size);
 
-    if total_delete > 0 {
-        let freed_space = ((pull_delete_count as u64
-            * (pull_total_size / pull_snapshots.len().max(1) as u64))
-            + (push_delete_count as u64 * (push_total_size / push_snapshots.len().max(1) as u64)))
+    if delete_count > 0 {
+        let freed_space = (delete_count as u64 * (total_size / snapshots.len().max(1) as u64))
             as f64
             / (1024.0 * 1024.0);
         println!(

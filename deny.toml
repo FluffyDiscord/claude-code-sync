@@ -1,6 +1,3 @@
-# `cargo deny check advisories bans` (mise run audit). Nothing deprecated,
-# abandoned or with a security advisory ships.
-
 [advisories]
 unmaintained = "all"
 unsound = "all"
@@ -12,7 +9,7 @@ multiple-versions = "allow"
 deny = [
     { crate = "atty", reason = "unmaintained and unsound; use std::io::IsTerminal" },
     { crate = "fuzzy-matcher", reason = "archived upstream" },
-    # No release since 2020 and no advisory. Allowed only where crossterm, the
-    # one maintained terminal backend inquire offers, still needs it on Windows.
+    # Allowed only through crossterm, inquire's one maintained terminal backend,
+    # which still needs it on Windows.
     { crate = "winapi", wrappers = ["crossterm", "crossterm_winapi"], reason = "abandoned; use windows-sys" },
 ]

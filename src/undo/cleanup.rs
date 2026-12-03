@@ -4,17 +4,16 @@ use std::fs;
 use std::path::Path;
 
 use super::snapshot::Snapshot;
-use crate::history::OperationType;
 
 pub struct SnapshotCleanupConfig {
-    pub max_count_per_type: usize,
+    pub max_count: usize,
     pub max_age_days: i64,
 }
 
 impl Default for SnapshotCleanupConfig {
     fn default() -> Self {
         Self {
-            max_count_per_type: 5,
+            max_count: 5,
             max_age_days: 7,
         }
     }
@@ -36,8 +35,7 @@ pub fn cleanup_old_snapshots_with_dir(
         return Ok(0);
     }
 
-    let mut pull_snapshots: Vec<(std::path::PathBuf, time::OffsetDateTime)> = Vec::new();
-    let mut push_snapshots: Vec<(std::path::PathBuf, time::OffsetDateTime)> = Vec::new();
+    let mut snapshots: Vec<(std::path::PathBuf, time::OffsetDateTime)> = Vec::new();
 
     for entry in fs::read_dir(&snapshots_dir)? {
         let entry = entry?;
@@ -49,33 +47,20 @@ pub fn cleanup_old_snapshots_with_dir(
 
         if let Ok(content) = fs::read_to_string(&path) {
             if let Ok(snapshot) = serde_json::from_str::<Snapshot>(&content) {
-                match snapshot.operation_type {
-                    OperationType::Pull => pull_snapshots.push((path, snapshot.timestamp)),
-                    OperationType::Push => push_snapshots.push((path, snapshot.timestamp)),
-                }
+                snapshots.push((path, snapshot.timestamp));
             }
         }
     }
 
-    pull_snapshots.sort_by_key(|s| std::cmp::Reverse(s.1));
-    push_snapshots.sort_by_key(|s| std::cmp::Reverse(s.1));
+    snapshots.sort_by_key(|s| std::cmp::Reverse(s.1));
 
     let now = time::OffsetDateTime::now_utc();
     let age_threshold = now - time::Duration::days(config.max_age_days);
 
     let mut to_delete = Vec::new();
 
-    for (idx, (path, timestamp)) in pull_snapshots.iter().enumerate() {
-        let within_count_limit = idx < config.max_count_per_type;
-        let within_age_limit = *timestamp >= age_threshold;
-
-        if !within_count_limit && !within_age_limit {
-            to_delete.push(path.clone());
-        }
-    }
-
-    for (idx, (path, timestamp)) in push_snapshots.iter().enumerate() {
-        let within_count_limit = idx < config.max_count_per_type;
+    for (idx, (path, timestamp)) in snapshots.iter().enumerate() {
+        let within_count_limit = idx < config.max_count;
         let within_age_limit = *timestamp >= age_threshold;
 
         if !within_count_limit && !within_age_limit {
@@ -111,6 +96,7 @@ pub fn cleanup_old_snapshots(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::history::OperationType;
     use crate::undo::test_support::metadata_only_snapshot;
     use tempfile::tempdir;
     use time::Duration;
@@ -132,7 +118,7 @@ mod tests {
         snapshots_aged_by_day(&snapshots_dir, 10, OperationType::Pull);
 
         let config = SnapshotCleanupConfig {
-            max_count_per_type: 5,
+            max_count: 5,
             max_age_days: 0,
         };
 
@@ -161,7 +147,7 @@ mod tests {
         }
 
         let config = SnapshotCleanupConfig {
-            max_count_per_type: 0,
+            max_count: 0,
             max_age_days: 50,
         };
 
@@ -174,51 +160,13 @@ mod tests {
     }
 
     #[test]
-    fn test_cleanup_snapshots_separates_operation_types() {
-        let temp_dir = tempdir().unwrap();
-        let snapshots_dir = temp_dir.path().join("snapshots");
-        fs::create_dir_all(&snapshots_dir).unwrap();
-
-        for i in 0..10 {
-            metadata_only_snapshot(&format!("pull_{i}"), OperationType::Pull, Duration::days(i))
-                .save_to_disk(Some(&snapshots_dir))
-                .unwrap();
-
-            let mut push = metadata_only_snapshot(
-                &format!("push_{i}"),
-                OperationType::Push,
-                Duration::days(i),
-            );
-            push.git_commit_hash = Some(format!("hash_{i}"));
-            push.branch = Some("main".to_string());
-            push.save_to_disk(Some(&snapshots_dir)).unwrap();
-        }
-
-        let config = SnapshotCleanupConfig {
-            max_count_per_type: 3,
-            max_age_days: 0,
-        };
-
-        let deleted =
-            cleanup_old_snapshots_with_dir(Some(config), false, Some(&snapshots_dir)).unwrap();
-
-        assert_eq!(deleted, 14, "Should delete 14 old snapshots");
-
-        let remaining = fs::read_dir(&snapshots_dir).unwrap().count();
-        assert_eq!(
-            remaining, 6,
-            "Should have 6 snapshots remaining (3 per type)"
-        );
-    }
-
-    #[test]
     fn test_cleanup_snapshots_dry_run() {
         let temp_dir = tempdir().unwrap();
         let snapshots_dir = temp_dir.path().join("snapshots");
         snapshots_aged_by_day(&snapshots_dir, 10, OperationType::Pull);
 
         let config = SnapshotCleanupConfig {
-            max_count_per_type: 3,
+            max_count: 3,
             max_age_days: 0,
         };
 

@@ -2,8 +2,6 @@ name: Release
 
 on:
   push:
-    # Binaries are not committed: every tag builds them and attaches them to
-    # its GitHub release.
     tags: ["v*"]
 
 permissions:
@@ -21,8 +19,6 @@ jobs:
         with:
           fetch-depth: 0
 
-      # A binary whose --version disagrees with its release is worse than no
-      # release at all. Checked once, before any platform builds.
       - name: Check the crate version matches the tag
         env:
           TAG: ${{ github.ref_name }}
@@ -34,8 +30,8 @@ jobs:
             exit 1
           fi
 
-      # Once, here: the matrix jobs racing to create the same release would
-      # leave the losers failed and their platform's assets missing.
+      # Create it here, once: matrix jobs racing to create it would fail and
+      # leave their platform's assets missing.
       - name: Ensure the release exists
         env:
           GH_TOKEN: ${{ github.token }}

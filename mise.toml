@@ -1,7 +1,6 @@
-# Dev toolchain + tasks (https://mise.jdx.dev). CI runs these same tasks via jdx/mise-action.
 [tools]
-rust = { version = "1.96", profile = "default" } # default profile includes rustfmt + clippy
-# cargo-binstall lets the cargo: backend below install prebuilt binaries instead of compiling.
+rust = { version = "1.96", profile = "default" } # `minimal` lacks rustfmt and clippy, which fmt and lint need
+# Nothing calls it directly: the cargo: backend below uses it to skip compiling.
 cargo-binstall = "1.20"
 "cargo:cargo-deny" = "0.20"
 

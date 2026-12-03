@@ -1,16 +1,10 @@
 #!/usr/bin/env python3
-"""Combine thin Mach-O binaries into one universal (fat) binary.
-
-Stands in for Apple's `lipo`, which does not exist on Linux. The fat container is a
-big-endian header followed by one record per slice; each slice is the unmodified thin
-binary, page-aligned. Format: mach-o/fat.h.
-"""
 import struct
 import sys
 
 FAT_MAGIC = 0xCAFEBABE
 MH_MAGIC_64 = 0xFEEDFACF
-ALIGN_EXPONENT = 14  # 16 KiB, the alignment Apple uses for arm64 slices
+ALIGN_EXPONENT = 14  # 16 KiB: arm64 slices must start on an arm64 page boundary
 
 
 def read_thin(path):

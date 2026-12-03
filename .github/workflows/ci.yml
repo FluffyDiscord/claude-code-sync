@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [master, "renovate/**"]
+    branches: [master]
   workflow_dispatch:
 
 jobs:
@@ -47,8 +47,8 @@ jobs:
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
 
-      # On a mise cache hit the toolchain is lazily reinstalled by the
-      # runner's rustup with profile=minimal, which lacks these components.
+      # Needed despite mise.toml's `default` profile: on a mise cache hit the runner's
+      # rustup reinstalls the toolchain with profile=minimal, which lacks these.
       - name: Ensure rustfmt and clippy components
         run: rustup component add rustfmt clippy
 

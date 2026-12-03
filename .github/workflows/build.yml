@@ -1,11 +1,7 @@
 name: Build Binaries
 
-# The release build matrix, shared by two callers:
-#   - release.yml calls it with a tag, and every asset is uploaded to that release.
-#   - a push to master that touches the build inputs runs it without a tag, so a
-#     broken target surfaces before the next release rather than halfway through it.
-# Asset names are a public interface: `self-update` and the README's download
-# links construct them. Rename with care.
+# `self-update` and the README's download links build the asset names, so
+# renaming an asset breaks both.
 on:
   workflow_call:
     inputs:
@@ -95,8 +91,8 @@ jobs:
             sha256sum ${{ matrix.asset_name }}.zip > ${{ matrix.asset_name }}.zip.sha256
           else
             strip claude-code-sync
-            # Every target builds on a native runner, so the stripped binary
-            # can be smoke-tested before it ships.
+            # The smoke test needs a runner that executes the target: x86_64 macOS
+            # runs on arm64 macos-latest through Rosetta. A cross-only target fails here.
             ./claude-code-sync --version
             tar czf ${{ matrix.asset_name }}.tar.gz claude-code-sync
             shasum -a 256 ${{ matrix.asset_name }}.tar.gz > ${{ matrix.asset_name }}.tar.gz.sha256

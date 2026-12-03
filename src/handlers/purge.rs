@@ -26,7 +26,8 @@ pub fn handle_purge(older_than_days: Option<u32>, dry_run: bool, assume_yes: boo
         return Ok(());
     }
 
-    if !confirmed(&plan, assume_yes) {
+    let purge_is_confirmed = confirm_purge(&plan, assume_yes);
+    if !purge_is_confirmed {
         println!("  {}", "Nothing was deleted.".yellow());
         return Ok(());
     }
@@ -146,7 +147,7 @@ fn describe(plan: &PurgePlan) {
     );
 }
 
-fn confirmed(plan: &PurgePlan, assume_yes: bool) -> bool {
+fn confirm_purge(plan: &PurgePlan, assume_yes: bool) -> bool {
     let question = format!(
         "Delete {} sessions here and in the sync repo?",
         plan.targets.len()
