@@ -15,7 +15,7 @@ Wrong behavior:
 
 Project:
 
-- [ ] CI on `origin/master` (v0.5.7) fails in `a_push_compacts_a_partial_clone_that_older_pulls_filled_with_copies` on Ubuntu and Windows (`src/git/mod.rs`).
+- [ ] CI on Windows fails in `a_partial_clone_reads_the_committed_copies_it_never_downloaded`: `plan.unsynced` is 1 instead of 0 when the committed copy has to be fetched into a sparse partial clone. Ubuntu and macOS pass (`tests/test_purge.rs:538`, `src/purge.rs`).
 
 ## Cleanup
 
