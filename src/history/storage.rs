@@ -280,7 +280,6 @@ mod tests {
 
     fn setup_test_env() -> (TempDir, PathBuf) {
         let temp_dir = TempDir::new().unwrap();
-        std::env::set_var("CLAUDE_CODE_SYNC_CONFIG_DIR", temp_dir.path());
         let history_path = temp_dir.path().join("operation-history.json");
         (temp_dir, history_path)
     }
@@ -495,7 +494,7 @@ mod tests {
     fn test_operation_history_clear() {
         let (_temp_dir, path) = setup_test_env();
 
-        let mut history = OperationHistory::new();
+        let mut history = OperationHistory::bound_to(Some(path.clone()));
 
         let record = OperationRecord::new(OperationType::Push, None, vec![]);
         history.operations.push(record);

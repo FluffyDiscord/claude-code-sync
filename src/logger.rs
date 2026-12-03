@@ -95,7 +95,10 @@ mod tests {
     #[test]
     #[serial]
     fn test_init_logger_succeeds() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        std::env::set_var("CLAUDE_CODE_SYNC_CONFIG_DIR", temp_dir.path());
         let result = init_logger();
+        std::env::remove_var("CLAUDE_CODE_SYNC_CONFIG_DIR");
         assert!(result.is_ok());
     }
 

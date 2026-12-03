@@ -124,8 +124,10 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     #[cfg(target_os = "linux")]
     fn test_xdg_config_home_respected() {
+        std::env::remove_var("CLAUDE_CODE_SYNC_CONFIG_DIR");
         std::env::set_var("XDG_CONFIG_HOME", "/tmp/test-xdg-config");
         let config_dir = ConfigManager::config_dir().unwrap();
         assert!(config_dir
