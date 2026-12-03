@@ -260,19 +260,17 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn tool_that_takes_the_remote_side(dir: &Path) -> String {
-        use std::os::unix::fs::PermissionsExt;
-        let script = dir.join("merge-tool.sh");
-        std::fs::write(&script, "#!/bin/sh\ncat \"$2\" > \"$4\"\n").unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        script.to_string_lossy().to_string()
+    fn shell_tool(dir: &Path, name: &str, body: &str) -> String {
+        let script = dir.join(name);
+        std::fs::write(&script, body).unwrap();
+        format!("sh {}", script.display())
     }
 
     #[test]
     #[cfg(unix)]
     fn a_tool_that_writes_the_output_pane_resolves_the_conflict() {
         let (dir, path) = local_file("local side\n");
-        let tool = tool_that_takes_the_remote_side(dir.path());
+        let tool = shell_tool(dir.path(), "merge-tool.sh", "cat \"$2\" > \"$4\"\n");
 
         let resolution = merge(
             &tool,
@@ -293,14 +291,15 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn a_merge_that_settles_on_the_local_version_is_applied() {
-        use std::os::unix::fs::PermissionsExt;
         let (dir, path) = local_file("local side\n");
-        let script = dir.path().join("take-local.sh");
-        std::fs::write(&script, "#!/bin/sh\nsleep 6\ncat \"$1\" > \"$4\"\n").unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tool = shell_tool(
+            dir.path(),
+            "take-local.sh",
+            "sleep 6\ncat \"$1\" > \"$4\"\n",
+        );
 
         let resolution = merge(
-            &script.to_string_lossy(),
+            &tool,
             &path,
             b"local side\n",
             b"remote side\n",
@@ -315,18 +314,15 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn an_editor_that_saves_the_local_version_after_the_handoff_is_applied() {
-        use std::os::unix::fs::PermissionsExt;
         let (dir, path) = local_file("local side\n");
-        let script = dir.path().join("handoff-take-local.sh");
-        std::fs::write(
-            &script,
-            "#!/bin/sh\n(sleep 1; cat \"$1\" > \"$4\") &\nexit 0\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tool = shell_tool(
+            dir.path(),
+            "handoff-take-local.sh",
+            "(sleep 1; cat \"$1\" > \"$4\") &\nexit 0\n",
+        );
 
         let resolution = merge(
-            &script.to_string_lossy(),
+            &tool,
             &path,
             b"local side\n",
             b"remote side\n",
@@ -341,14 +337,11 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn a_tool_closed_without_saving_applies_nothing() {
-        use std::os::unix::fs::PermissionsExt;
         let (dir, path) = local_file("local side\n");
-        let script = dir.path().join("closed-unsaved.sh");
-        std::fs::write(&script, "#!/bin/sh\nsleep 6\nexit 0\n").unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tool = shell_tool(dir.path(), "closed-unsaved.sh", "sleep 6\nexit 0\n");
 
         let resolution = merge(
-            &script.to_string_lossy(),
+            &tool,
             &path,
             b"local side\n",
             b"remote side\n",
@@ -363,14 +356,11 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn the_base_pane_holds_the_version_both_sides_started_from() {
-        use std::os::unix::fs::PermissionsExt;
         let (dir, path) = local_file("local side\n");
-        let script = dir.path().join("take-base.sh");
-        std::fs::write(&script, "#!/bin/sh\ncat \"$3\" > \"$4\"\n").unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tool = shell_tool(dir.path(), "take-base.sh", "cat \"$3\" > \"$4\"\n");
 
         let resolution = merge(
-            &script.to_string_lossy(),
+            &tool,
             &path,
             b"local side\n",
             b"remote side\n",
@@ -401,24 +391,15 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"local side\n".to_vec());
     }
 
-    #[cfg(unix)]
-    fn tool_that_saves_twice(dir: &Path) -> String {
-        use std::os::unix::fs::PermissionsExt;
-        let script = dir.join("slow-merge-tool.sh");
-        std::fs::write(
-            &script,
-            "#!/bin/sh\nprintf 'half\\n' > \"$4\"\nsleep 6\nprintf 'final\\n' > \"$4\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        script.to_string_lossy().to_string()
-    }
-
     #[test]
     #[cfg(unix)]
     fn a_tool_still_open_after_a_save_is_waited_for() {
         let (dir, path) = local_file("local side\n");
-        let tool = tool_that_saves_twice(dir.path());
+        let tool = shell_tool(
+            dir.path(),
+            "slow-merge-tool.sh",
+            "printf 'half\\n' > \"$4\"\nsleep 6\nprintf 'final\\n' > \"$4\"\n",
+        );
 
         let resolution = merge(
             &tool,
@@ -436,18 +417,15 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn a_tool_that_exits_with_a_failure_after_saving_applies_nothing() {
-        use std::os::unix::fs::PermissionsExt;
         let (dir, path) = local_file("local side\n");
-        let script = dir.path().join("cancelled-merge-tool.sh");
-        std::fs::write(
-            &script,
-            "#!/bin/sh\nprintf 'partial\\n' > \"$4\"\nsleep 6\nexit 1\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tool = shell_tool(
+            dir.path(),
+            "cancelled-merge-tool.sh",
+            "printf 'partial\\n' > \"$4\"\nsleep 6\nexit 1\n",
+        );
 
         let resolution = merge(
-            &script.to_string_lossy(),
+            &tool,
             &path,
             b"local side\n",
             b"remote\n",
