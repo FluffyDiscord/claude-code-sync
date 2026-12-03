@@ -36,6 +36,10 @@ pub fn is_denied(rel_path: &Path) -> bool {
             return true;
         }
 
+        if crate::live_file::is_left_behind_by_a_run(name) {
+            return true;
+        }
+
         if DENIED_NAME_PREFIXES
             .iter()
             .any(|prefix| name.starts_with(prefix))

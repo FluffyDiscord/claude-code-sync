@@ -10,5 +10,5 @@ mod test_support;
 
 pub use cleanup::{cleanup_old_snapshots, cleanup_old_snapshots_with_dir, SnapshotCleanupConfig};
 pub use operations::{undo_pull, undo_push};
-pub use preview::{preview_undo_pull, preview_undo_push, UndoPreview, VerbosityLevel};
+pub use preview::{preview_undo_pull, preview_undo_push, UndoPreview};
 pub use snapshot::Snapshot;

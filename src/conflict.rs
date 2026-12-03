@@ -54,6 +54,9 @@ pub struct Conflict {
 
     pub remote_hash: String,
 
+    #[serde(default)]
+    pub local_summarized_bytes: u64,
+
     pub resolution: ConflictResolution,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -85,6 +88,7 @@ impl Conflict {
             remote_message_count: remote.message_count(),
             local_hash: local.content_hash().to_string(),
             remote_hash: remote.content_hash().to_string(),
+            local_summarized_bytes: local.summarized_bytes(),
             resolution: ConflictResolution::Pending,
             merge_error: None,
         }

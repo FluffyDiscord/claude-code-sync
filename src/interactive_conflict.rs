@@ -5,6 +5,7 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use crate::conflict::{conflict_copies_dir, Conflict, ConflictResolution, CONFLICT_SUFFIX_PREFIX};
+use crate::live_file::{self, Edit, Outcome};
 use crate::parser::ConversationSession;
 
 #[derive(Debug, Clone)]
@@ -216,9 +217,7 @@ pub fn resolve_conflicts_interactive(conflicts: &mut [Conflict]) -> Result<Resol
         .context("Failed to get confirmation")?;
 
     if !confirm {
-        return Err(anyhow::anyhow!(
-            "Resolution cancelled by user. No changes were made."
-        ));
+        return Err(anyhow::anyhow!("Resolution cancelled by user."));
     }
 
     Ok(result)
@@ -267,21 +266,41 @@ pub fn apply_resolutions(
     let mut renames = Vec::new();
 
     for conflict in &result.keep_remote {
-        if let Some(remote_session) = find_remote_session(conflict, remote_sessions) {
-            remote_session
-                .copy_to(&conflict.local_file)
-                .with_context(|| {
-                    format!(
-                        "Failed to overwrite local file with remote: {}",
-                        conflict.local_file.display()
-                    )
-                })?;
+        let Some(remote_session) = find_remote_session(conflict, remote_sessions) else {
+            continue;
+        };
+        let remote_content = remote_session.read_summarized_content()?;
+        let mut changed_since_found = false;
+        let outcome = live_file::rewrite(&conflict.local_file, |held| {
+            let edit = replace_what_was_seen(conflict, &remote_content, held);
+            changed_since_found = matches!(edit, Ok(Edit::Keep));
+            edit
+        })
+        .with_context(|| {
+            format!(
+                "Failed to overwrite local file with remote: {}",
+                conflict.local_file.display()
+            )
+        })?;
 
-            println!(
+        match outcome {
+            Outcome::Written => println!(
                 "  {} Overwrote local with remote: {}",
                 "✓".yellow(),
                 conflict.local_file.display()
-            );
+            ),
+            Outcome::Kept if !changed_since_found => println!(
+                "  {} Local already matches remote: {}",
+                "✓".yellow(),
+                conflict.local_file.display()
+            ),
+            Outcome::LinkTargetMissing => {}
+            Outcome::Kept | Outcome::KeptChanging => println!(
+                "  {} {} changed after the conflict was found, so it was left as it is; \
+                 the next pull resolves it",
+                "!".yellow(),
+                conflict.local_file.display()
+            ),
         }
     }
 
@@ -299,6 +318,32 @@ pub fn apply_resolutions(
     }
 
     Ok(renames)
+}
+
+fn replace_what_was_seen(
+    conflict: &Conflict,
+    remote_content: &[u8],
+    held: Option<&[u8]>,
+) -> Result<Edit> {
+    let held = held.unwrap_or_default();
+    let seen_length = usize::try_from(conflict.local_summarized_bytes)?;
+    let Some((seen, written_since)) = held.split_at_checked(seen_length) else {
+        return Ok(Edit::Keep);
+    };
+    let is_what_was_seen = crate::parser::hash_content(seen, &conflict.local_file)
+        .is_ok_and(|seen_hash| seen_hash == conflict.local_hash);
+    if !is_what_was_seen {
+        return Ok(Edit::Keep);
+    }
+
+    let mut replacement = remote_content.to_vec();
+    let ends_mid_line = replacement.last().is_some_and(|byte| *byte != b'\n');
+    let needs_line_break = ends_mid_line && !written_since.is_empty();
+    if needs_line_break {
+        replacement.push(b'\n');
+    }
+    replacement.extend_from_slice(written_since);
+    Ok(Edit::Replace(replacement))
 }
 
 pub fn save_new_remote_copy(
@@ -425,6 +470,35 @@ mod tests {
         assert!(
             format_menu_header(&conflict).contains("Failed to create file: s1.jsonl"),
             "the menu shows why the automatic merge failed"
+        );
+    }
+
+    #[test]
+    fn choosing_remote_keeps_a_line_claude_code_wrote_after_the_conflict_was_found() {
+        let local_dir = tempfile::TempDir::new().unwrap();
+        let remote_dir = tempfile::TempDir::new().unwrap();
+        let local_path = local_dir.path().join("s1.jsonl");
+        let remote_path = remote_dir.path().join("s1.jsonl");
+        let local_line = "{\"type\":\"user\",\"uuid\":\"local\",\"sessionId\":\"s1\"}\n";
+        let remote_line = "{\"type\":\"user\",\"uuid\":\"remote\",\"sessionId\":\"s1\"}\n";
+        let live_line = "{\"type\":\"user\",\"uuid\":\"live\",\"sessionId\":\"s1\"}\n";
+        std::fs::write(&local_path, local_line).unwrap();
+        std::fs::write(&remote_path, remote_line).unwrap();
+        let local = ConversationSession::from_file(&local_path).unwrap();
+        let remote = ConversationSession::from_file(&remote_path).unwrap();
+        let mut result = ResolutionResult::new();
+        result.keep_remote.push(Conflict::new(&local, &remote));
+
+        let mut claude_code = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&local_path)
+            .unwrap();
+        std::io::Write::write_all(&mut claude_code, live_line.as_bytes()).unwrap();
+        apply_resolutions(&result, &[remote], remote_dir.path()).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&local_path).unwrap(),
+            format!("{remote_line}{live_line}")
         );
     }
 }

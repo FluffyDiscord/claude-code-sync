@@ -147,14 +147,17 @@ impl Snapshot {
         Ok(())
     }
 
-    fn remove_created_file(&self, path_str: &str) -> Result<()> {
-        let removed = live_file::remove_unless_changed(Path::new(path_str), |set_aside| {
+    fn remove_created_files(&self, path_strs: &[String]) -> Result<()> {
+        let paths: Vec<&Path> = path_strs.iter().map(Path::new).collect();
+        let removed = live_file::remove_unless_changed(&paths, |index, set_aside| {
             let content = fs::read(set_aside).ok();
-            !self.differs_from_pull_result(path_str, content.as_deref())
+            !self.differs_from_pull_result(&path_strs[index], content.as_deref())
         })
-        .with_context(|| format!("Failed to delete file: {path_str}"))?;
-        if !removed {
-            warn_kept(path_str);
+        .context("Failed to delete the files the pull created")?;
+        for (path_str, removed) in path_strs.iter().zip(removed) {
+            if !removed {
+                warn_kept(path_str);
+            }
         }
         Ok(())
     }
@@ -178,9 +181,7 @@ impl Snapshot {
             warn_kept(&path_str);
         }
 
-        for path_str in self.list_created_files_to_remove() {
-            self.remove_created_file(&path_str)?;
-        }
+        self.remove_created_files(&self.list_created_files_to_remove())?;
 
         for path_str in self.files.keys() {
             let target = &targets[path_str.as_str()];

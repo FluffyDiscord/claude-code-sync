@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -42,7 +40,6 @@ pub(super) fn metadata_only_snapshot(
         operation_type,
         git_commit_hash: None,
         files: HashMap::new(),
-        branch: None,
         deleted_files: Vec::new(),
         written_hashes: HashMap::new(),
         absent_after_operation: Vec::new(),
@@ -86,6 +83,15 @@ impl HistoryBuilder {
         let mut record =
             OperationRecord::new(operation_type, Some(branch.to_string()), vec![summary]);
         record.snapshot_path = snapshot.map(Path::to_path_buf);
+
+        self.history.add_operation(record).unwrap();
+        self
+    }
+
+    pub(super) fn push_with_commit_hash(mut self, branch: &str, commit_hash: &str) -> Self {
+        let mut record =
+            OperationRecord::new(OperationType::Push, Some(branch.to_string()), vec![]);
+        record.commit_hash = Some(commit_hash.to_string());
 
         self.history.add_operation(record).unwrap();
         self

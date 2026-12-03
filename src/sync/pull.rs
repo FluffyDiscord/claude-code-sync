@@ -5,7 +5,6 @@ use inquire::Confirm;
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use crate::conflict::ConflictDetector;
 use crate::filter::FilterConfig;
@@ -183,7 +182,7 @@ fn undo_merge(repo: &GitRepo, repo_path: &Path, head_before_merge: &str) -> Resu
         return Ok(());
     }
 
-    let output = Command::new("git")
+    let output = crate::git::build_git_command()
         .args(["reset", "--keep", "--quiet", head_before_merge])
         .current_dir(repo_path)
         .output()
@@ -292,13 +291,11 @@ fn create_transcript(
 
 pub fn pull_history(
     fetch_remote: bool,
-    branch: Option<&str>,
     interactive: bool,
     verbosity: crate::VerbosityLevel,
 ) -> Result<PullOutcome> {
     pull_history_confirmed_by(
         fetch_remote,
-        branch,
         interactive,
         verbosity,
         terminal_confirmation(interactive),
@@ -307,7 +304,6 @@ pub fn pull_history(
 
 pub(crate) fn pull_history_confirmed_by(
     fetch_remote: bool,
-    branch: Option<&str>,
     interactive: bool,
     verbosity: crate::VerbosityLevel,
     confirm_pull: PullConfirmation,
@@ -324,15 +320,17 @@ pub(crate) fn pull_history_confirmed_by(
     super::limit_checkout(&repo, &filter)?;
     let claude_dir = claude_projects_dir()?;
 
-    let branch_name = branch
-        .map(|s| s.to_string())
-        .or_else(|| repo.current_branch().ok())
-        .unwrap_or_else(|| "main".to_string());
+    let fetches_remote = fetch_remote && state.has_remote;
+    let branch_name = if fetches_remote {
+        repo.checked_out_branch()?
+    } else {
+        repo.current_branch()?
+    };
 
     super::commit_sync_attributes(&repo, &state.sync_repo_path)?;
     let head_before_merge = repo.current_commit_hash().ok();
 
-    if fetch_remote && state.has_remote {
+    if fetches_remote {
         println!("  {} from remote...", "Fetching".cyan());
 
         let resolve_conflict = |file: &ConflictedFile| {
@@ -590,18 +588,19 @@ pub(crate) fn pull_history_confirmed_by(
                     let resolution_result =
                         crate::interactive_conflict::resolve_conflicts_interactive(
                             &mut smart_merge_failed_conflicts,
-                        )?;
+                        )
+                        .with_context(|| {
+                            format!(
+                                "Already smart merged {smart_merge_success_count} of {} conflicts",
+                                detector.conflict_count()
+                            )
+                        })?;
 
-                    let renames = crate::interactive_conflict::apply_resolutions(
+                    crate::interactive_conflict::apply_resolutions(
                         &resolution_result,
                         &remote_sessions,
                         &remote_projects_dir,
-                    )?;
-
-                    let report = ConflictReport::from_conflicts(detector.conflicts());
-                    save_conflict_report(&report)?;
-
-                    renames
+                    )?
                 } else {
                     println!(
                         "\n{} Using automatic conflict resolution (keep both versions)",
@@ -627,9 +626,6 @@ pub(crate) fn pull_history_confirmed_by(
                             renames.push((conflict.remote_file.clone(), renamed_path));
                         }
                     }
-
-                    let report = ConflictReport::from_conflicts(detector.conflicts());
-                    save_conflict_report(&report)?;
 
                     renames
                 }
@@ -821,12 +817,17 @@ pub(crate) fn pull_history_confirmed_by(
     }
 
     let recorded = record_pull(saved_snapshot, created_paths, operation_record, verbosity);
+    let conflict_report = ConflictReport::from_conflicts(detector.conflicts());
+    let report_saved = save_conflict_report(&conflict_report);
 
     let artifact_report = match written {
         Ok(report) => report,
         Err(error) => {
             if let Err(record_error) = recorded {
                 log::warn!("{record_error:#}");
+            }
+            if let Err(report_error) = report_saved {
+                log::warn!("{report_error:#}");
             }
             if undo_available {
                 return Err(error.context(PARTIAL_PULL_UNDO_HINT));
@@ -835,6 +836,7 @@ pub(crate) fn pull_history_confirmed_by(
         }
     };
     recorded?;
+    report_saved?;
 
     println!("\n{}", "=== Pull Summary ===".bold().cyan());
 
@@ -1040,16 +1042,9 @@ mod tests {
         repo.commit("remote transcript").unwrap();
 
         std::fs::create_dir_all(config.join("claude-code-sync")).unwrap();
-        let state = SyncState {
-            sync_repo_path: repo_path.clone(),
-            has_remote: false,
-            is_cloned_repo: false,
-        };
-        std::fs::write(
-            config.join("claude-code-sync/state.json"),
-            serde_json::to_string_pretty(&state).unwrap(),
-        )
-        .unwrap();
+        crate::sync::MultiRepoState::new_default_repo(repo_path.clone(), false)
+            .save_to(&config.join("claude-code-sync/state.json"))
+            .unwrap();
         let filter = FilterConfig {
             mapped_projects_only: false,
             ..Default::default()
@@ -1069,7 +1064,6 @@ mod tests {
 
         let pulled = pull_history_confirmed_by(
             false,
-            None,
             false,
             crate::VerbosityLevel::Quiet,
             Some(&create_locally),

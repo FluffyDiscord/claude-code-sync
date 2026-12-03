@@ -195,11 +195,6 @@ impl FilterConfig {
         crate::config::ConfigManager::filter_config_path()
     }
 
-    pub fn should_include(&self, file_path: &Path) -> bool {
-        let path_text = file_path.to_string_lossy();
-        self.fits_file_limits(file_path) && self.matches_patterns(&path_text)
-    }
-
     pub fn should_include_transcript(
         &self,
         projects_dir: &Path,
@@ -313,6 +308,7 @@ impl FilterConfig {
                  and nothing would ever sync"
             );
         }
+        crate::merge_tool::split_command(&self.merge_tool)?;
         crate::project_map::validate(&self.project_map)?;
         Ok(())
     }
@@ -507,7 +503,8 @@ pub fn set_prefer_merge_tool(prefer: bool) -> Result<()> {
     config.validate()?;
     config.save()?;
 
-    let starting_option = if prefer { "merge" } else { "the first option" };
+    let has_merge_tool = crate::merge_tool::has_merge_tool(&config.merge_tool);
+    let starting_option = crate::merge_tool::describe_starting_option(prefer, has_merge_tool);
     println!("{}", format!("Prompts start on: {starting_option}").green());
     Ok(())
 }
@@ -768,11 +765,14 @@ pub fn show_config() -> Result<()> {
         }
     );
 
+    let has_merge_tool = crate::merge_tool::has_merge_tool(&config.merge_tool);
+    let starting_option =
+        crate::merge_tool::describe_starting_option(config.prefer_merge_tool, has_merge_tool);
     println!(
         "  {}: {}",
         "Prefer merge tool".cyan(),
         if config.prefer_merge_tool {
-            "Yes (prompts start on merge)".green()
+            format!("Yes (prompts start on {starting_option})").green()
         } else {
             "No".yellow()
         }
@@ -853,6 +853,17 @@ mod tests {
 
     use super::*;
 
+    const UNUSED_PROJECTS_DIR: &str = "/nonexistent-projects";
+
+    fn includes_transcript_in(config: &FilterConfig, projects_dir: &Path, relative: &str) -> bool {
+        let transcript = projects_dir.join(relative);
+        config.should_include_transcript(projects_dir, &transcript, &mut LocalFolderNames::new())
+    }
+
+    fn includes_transcript(config: &FilterConfig, relative: &str) -> bool {
+        includes_transcript_in(config, Path::new(UNUSED_PROJECTS_DIR), relative)
+    }
+
     #[test]
     fn enabling_lfs_leaves_transcripts_out_of_it() {
         let config: FilterConfig = toml::from_str("enable_lfs = true").unwrap();
@@ -910,12 +921,14 @@ mod tests {
 
     #[test]
     fn test_zero_max_file_size_excludes_every_real_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("session.jsonl");
-        fs::write(&file, b"x").unwrap();
+        let projects_dir = tempfile::tempdir().unwrap();
+        let project_dir = projects_dir.path().join("-proj");
+        fs::create_dir(&project_dir).unwrap();
+        fs::write(project_dir.join("session.jsonl"), b"x").unwrap();
 
+        let default_config = FilterConfig::default();
         assert!(
-            FilterConfig::default().should_include(&file),
+            includes_transcript_in(&default_config, projects_dir.path(), "-proj/session.jsonl"),
             "sanity: the default config includes this file"
         );
 
@@ -924,7 +937,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            !broken.should_include(&file),
+            !includes_transcript_in(&broken, projects_dir.path(), "-proj/session.jsonl"),
             "a 0-byte limit excludes every non-empty file — this is the damage"
         );
     }
@@ -949,43 +962,54 @@ mod tests {
 
     #[test]
     fn test_exclude_attachments_filter() {
-        use std::path::PathBuf;
-
         let config_include_all = FilterConfig::default();
 
-        assert!(config_include_all.should_include(&PathBuf::from("session.jsonl")));
+        assert!(includes_transcript(
+            &config_include_all,
+            "-proj/session.jsonl"
+        ));
 
-        assert!(config_include_all.should_include(&PathBuf::from("image.png")));
-        assert!(config_include_all.should_include(&PathBuf::from("document.pdf")));
+        assert!(includes_transcript(&config_include_all, "-proj/image.png"));
+        assert!(includes_transcript(
+            &config_include_all,
+            "-proj/document.pdf"
+        ));
 
         let config_exclude = FilterConfig {
             exclude_attachments: true,
             ..Default::default()
         };
 
-        assert!(config_exclude.should_include(&PathBuf::from("session.jsonl")));
+        assert!(includes_transcript(&config_exclude, "-proj/session.jsonl"));
+        assert!(includes_transcript(
+            &config_exclude,
+            "-proj/session/subagents/agent.jsonl"
+        ));
 
-        assert!(!config_exclude.should_include(&PathBuf::from("image.png")));
-        assert!(!config_exclude.should_include(&PathBuf::from("image.jpg")));
-        assert!(!config_exclude.should_include(&PathBuf::from("document.pdf")));
-        assert!(!config_exclude.should_include(&PathBuf::from("archive.zip")));
+        assert!(!includes_transcript(&config_exclude, "-proj/image.png"));
+        assert!(!includes_transcript(&config_exclude, "-proj/image.jpg"));
+        assert!(!includes_transcript(&config_exclude, "-proj/document.pdf"));
+        assert!(!includes_transcript(&config_exclude, "-proj/archive.zip"));
+        assert!(!includes_transcript(&config_exclude, "-proj/video.mp4"));
+        assert!(!includes_transcript(
+            &config_exclude,
+            "-proj/nested/file.jpg"
+        ));
     }
 
     #[test]
     fn test_exclude_attachments_with_patterns() {
-        use std::path::PathBuf;
-
         let config = FilterConfig {
             exclude_attachments: true,
             exclude_patterns: vec!["*test*".to_string()],
             ..Default::default()
         };
 
-        assert!(!config.should_include(&PathBuf::from("image.png")));
+        assert!(!includes_transcript(&config, "-path-prod/image.png"));
 
-        assert!(!config.should_include(&PathBuf::from("/path/test/session.jsonl")));
+        assert!(!includes_transcript(&config, "-path-test/session.jsonl"));
 
-        assert!(config.should_include(&PathBuf::from("/path/prod/session.jsonl")));
+        assert!(includes_transcript(&config, "-path-prod/session.jsonl"));
     }
 
     #[test]

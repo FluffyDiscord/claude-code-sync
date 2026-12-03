@@ -25,9 +25,6 @@ pub struct Snapshot {
     #[serde(with = "base64_map")]
     pub files: HashMap<String, Vec<u8>>,
 
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub branch: Option<String>,
-
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deleted_files: Vec<String>,
 
@@ -125,7 +122,6 @@ impl Snapshot {
             operation_type,
             git_commit_hash: commit_hash.map(|s| s.to_string()),
             files,
-            branch: None,
             deleted_files: Vec::new(),
             written_hashes: HashMap::new(),
             absent_after_operation: Vec::new(),
@@ -374,6 +370,23 @@ mod tests {
             crate::datetime::format_utc(snapshot.timestamp, crate::datetime::DATE_SECONDS_UTC),
             "2026-11-24 20:54:33 UTC"
         );
+        assert_eq!(snapshot.files["/tmp/a.jsonl"], b"hi");
+    }
+
+    #[test]
+    fn test_push_snapshot_written_before_0_2_0_still_loads() {
+        let written_before_0_2_0 = r#"{
+            "snapshot_id": "4f1c2a9e-0000-4000-8000-000000000001",
+            "timestamp": "2025-12-01T10:00:00Z",
+            "operation_type": "push",
+            "git_commit_hash": "0123456789abcdef0123456789abcdef01234567",
+            "files": {"/tmp/a.jsonl": "aGk="},
+            "branch": "main"
+        }"#;
+
+        let snapshot: Snapshot = serde_json::from_str(written_before_0_2_0).unwrap();
+
+        assert_eq!(snapshot.operation_type, OperationType::Push);
         assert_eq!(snapshot.files["/tmp/a.jsonl"], b"hi");
     }
 

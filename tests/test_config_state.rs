@@ -2,8 +2,8 @@ mod common;
 
 use anyhow::Result;
 use claude_code_sync::config::ConfigManager;
-use claude_code_sync::filter::FilterConfig;
-use claude_code_sync::sync::SyncState;
+use claude_code_sync::filter::{FilterConfig, LocalFolderNames};
+use claude_code_sync::sync::{MultiRepoState, SyncState};
 use common::ConfigEnv;
 use serial_test::serial;
 use std::path::PathBuf;
@@ -115,9 +115,15 @@ fn test_load_repairs_a_zero_max_file_size() -> Result<()> {
         "load must repair a 0-byte limit rather than return it"
     );
 
-    let file = env.join("session.jsonl");
-    std::fs::write(&file, b"x")?;
-    assert!(loaded.should_include(&file));
+    let projects_dir = env.join("projects");
+    let transcript = projects_dir.join("-proj").join("session.jsonl");
+    std::fs::create_dir_all(transcript.parent().unwrap())?;
+    std::fs::write(&transcript, b"x")?;
+    assert!(loaded.should_include_transcript(
+        &projects_dir,
+        &transcript,
+        &mut LocalFolderNames::new()
+    ));
 
     Ok(())
 }
@@ -128,44 +134,62 @@ fn test_filter_config_with_attachments() -> Result<()> {
         exclude_attachments: true,
         ..Default::default()
     };
+    let projects_dir = PathBuf::from("/nonexistent-projects");
+    let includes_transcript = |name: &str| {
+        let transcript = projects_dir.join("-proj").join(name);
+        config.should_include_transcript(&projects_dir, &transcript, &mut LocalFolderNames::new())
+    };
 
-    assert!(config.should_include(&PathBuf::from("session.jsonl")));
+    assert!(includes_transcript("session.jsonl"));
 
-    assert!(!config.should_include(&PathBuf::from("image.png")));
-    assert!(!config.should_include(&PathBuf::from("document.pdf")));
-    assert!(!config.should_include(&PathBuf::from("video.mp4")));
+    assert!(!includes_transcript("image.png"));
+    assert!(!includes_transcript("document.pdf"));
+    assert!(!includes_transcript("video.mp4"));
 
     Ok(())
 }
 
 #[test]
+#[serial]
 fn test_sync_state_with_cloned_flag() -> Result<()> {
-    let state = SyncState {
-        sync_repo_path: PathBuf::from("/tmp/test-repo"),
-        has_remote: true,
-        is_cloned_repo: true,
-    };
+    let env = ConfigEnv::new();
+    let mut state = MultiRepoState::new_default_repo(PathBuf::from("/tmp/test-repo"), true);
+    for repo in state.repos.values_mut() {
+        repo.is_cloned_repo = true;
+    }
 
     let serialized = serde_json::to_string(&state)?;
     assert!(serialized.contains("is_cloned_repo"));
     assert!(serialized.contains("true"));
 
-    let deserialized: SyncState = serde_json::from_str(&serialized)?;
-    assert_eq!(deserialized.sync_repo_path, PathBuf::from("/tmp/test-repo"));
-    assert!(deserialized.has_remote);
-    assert!(deserialized.is_cloned_repo);
+    env.write_state_json(&serialized);
+    let loaded = SyncState::load()?;
+    assert_eq!(loaded.sync_repo_path, PathBuf::from("/tmp/test-repo"));
+    assert!(loaded.has_remote);
+    assert!(loaded.is_cloned_repo);
 
     Ok(())
 }
 
 #[test]
-fn test_sync_state_backwards_compatible() -> Result<()> {
-    let old_state_json = r#"{
-        "sync_repo_path": "/tmp/test-repo",
-        "has_remote": true
-    }"#;
+#[serial]
+fn test_sync_state_without_cloned_flag_defaults_to_false() -> Result<()> {
+    let env = ConfigEnv::new();
+    env.write_state_json(
+        r#"{
+        "version": 2,
+        "active_repo": "default",
+        "repos": {
+            "default": {
+                "name": "default",
+                "sync_repo_path": "/tmp/test-repo",
+                "has_remote": true
+            }
+        }
+    }"#,
+    );
 
-    let state: SyncState = serde_json::from_str(old_state_json)?;
+    let state = SyncState::load()?;
     assert!(state.has_remote);
     assert!(!state.is_cloned_repo);
 

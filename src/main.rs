@@ -61,10 +61,6 @@ enum Commands {
         )]
         push_remote: bool,
 
-        /// Branch to push to (default: current branch)
-        #[arg(short, long)]
-        branch: Option<String>,
-
         /// Exclude file attachments (images, etc.) from sync
         #[arg(long)]
         exclude_attachments: bool,
@@ -96,10 +92,6 @@ enum Commands {
         )]
         fetch_remote: bool,
 
-        /// Branch to pull from (default: current branch)
-        #[arg(short, long)]
-        branch: Option<String>,
-
         /// Interactive mode - preview changes and confirm before pulling
         #[arg(short, long)]
         interactive: bool,
@@ -118,10 +110,6 @@ enum Commands {
         /// Commit message for push (optional)
         #[arg(short, long)]
         message: Option<String>,
-
-        /// Branch to sync with (default: current branch)
-        #[arg(short, long)]
-        branch: Option<String>,
 
         /// Exclude file attachments (images, etc.) from sync
         #[arg(long)]
@@ -189,7 +177,7 @@ enum Commands {
         #[arg(long)]
         enable_lfs: Option<bool>,
 
-        /// File patterns to track with LFS (comma-separated, e.g., "*.jsonl,*.png")
+        /// File patterns to track with LFS (comma-separated, e.g., "*.png,*.pdf")
         #[arg(long)]
         lfs_patterns: Option<String>,
 
@@ -261,7 +249,7 @@ enum Commands {
         #[arg(short, long)]
         wizard: bool,
 
-        /// Export current config as claude-code-sync-init.toml in the current directory
+        /// Export current config as .claude-code-sync-init.toml in the current directory
         #[arg(long)]
         export: bool,
     },
@@ -328,7 +316,7 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
 
-        /// Maximum number of snapshots to keep per operation type
+        /// Maximum number of snapshots to keep, counted across all operation types
         #[arg(long, default_value_t = 5)]
         max_count: usize,
 
@@ -380,6 +368,10 @@ enum UndoOperation {
         /// Preview the undo without executing it
         #[arg(long)]
         preview: bool,
+
+        /// Undo without asking (required outside a terminal)
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
 
     /// Undo the last push operation
@@ -387,6 +379,10 @@ enum UndoOperation {
         /// Preview the undo without executing it
         #[arg(long)]
         preview: bool,
+
+        /// Undo without asking (required outside a terminal)
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
 }
 
@@ -418,7 +414,6 @@ enum HistoryAction {
 }
 
 fn main() -> Result<()> {
-    logger::rotate_log_if_needed().ok();
     logger::init_logger().ok();
 
     log::debug!("claude-code-sync started");
@@ -429,7 +424,6 @@ fn main() -> Result<()> {
 
     let command = cli.command.unwrap_or(Commands::Sync {
         message: None,
-        branch: None,
         exclude_attachments: false,
         interactive: false,
         verbose: false,
@@ -439,8 +433,15 @@ fn main() -> Result<()> {
     let is_init_command = matches!(command, Commands::Init { .. });
     let is_config_command = matches!(command, Commands::Config { .. });
     let is_self_update_command = matches!(command, Commands::SelfUpdate { .. });
+    let runs_onboarding =
+        needs_onboarding && !is_init_command && !is_config_command && !is_self_update_command;
 
-    if needs_onboarding && !is_init_command && !is_config_command && !is_self_update_command {
+    let takes_run_lock = runs_onboarding || changes_data(&command);
+    if takes_run_lock {
+        claude_code_sync::run_lock::lock_this_run()?;
+    }
+
+    if runs_onboarding {
         log::info!("Running onboarding flow - first time setup detected");
 
         let initialized = try_init_from_config().unwrap_or(false);
@@ -521,7 +522,6 @@ fn main() -> Result<()> {
         Commands::Push {
             message,
             push_remote,
-            branch,
             exclude_attachments,
             interactive,
             verbose,
@@ -538,7 +538,6 @@ fn main() -> Result<()> {
             sync::push_history(
                 message.as_deref(),
                 push_remote,
-                branch.as_deref(),
                 exclude_attachments,
                 interactive,
                 verbosity,
@@ -546,7 +545,6 @@ fn main() -> Result<()> {
         }
         Commands::Pull {
             fetch_remote,
-            branch,
             interactive,
             verbose,
             quiet,
@@ -559,11 +557,10 @@ fn main() -> Result<()> {
                 VerbosityLevel::Normal
             };
 
-            sync::pull_history(fetch_remote, branch.as_deref(), interactive, verbosity)?;
+            sync::pull_history(fetch_remote, interactive, verbosity)?;
         }
         Commands::Sync {
             message,
-            branch,
             exclude_attachments,
             interactive,
             verbose,
@@ -582,7 +579,6 @@ fn main() -> Result<()> {
             }
             sync::sync_bidirectional(
                 message.as_deref(),
-                branch.as_deref(),
                 exclude_attachments,
                 interactive,
                 verbosity,
@@ -728,11 +724,11 @@ fn main() -> Result<()> {
             };
 
             match operation {
-                UndoOperation::Pull { preview } => {
-                    handle_undo_pull(preview, verbosity)?;
+                UndoOperation::Pull { preview, yes } => {
+                    handle_undo_pull(preview, yes, verbosity)?;
                 }
-                UndoOperation::Push { preview } => {
-                    handle_undo_push(preview, verbosity)?;
+                UndoOperation::Push { preview, yes } => {
+                    handle_undo_push(preview, yes, verbosity)?;
                 }
             }
         }
@@ -781,13 +777,39 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+fn changes_data(command: &Commands) -> bool {
+    match command {
+        Commands::Status { .. } | Commands::Report { .. } => false,
+        Commands::Undo { operation, .. } => match operation {
+            UndoOperation::Pull { preview, .. } | UndoOperation::Push { preview, .. } => !preview,
+        },
+        Commands::Purge { dry_run, .. } | Commands::CleanupSnapshots { dry_run, .. } => !dry_run,
+        Commands::SelfUpdate { check, .. } => !check,
+        Commands::Remote { action } => !matches!(action, RemoteAction::Show),
+        Commands::History { action } => matches!(action, HistoryAction::Clear),
+        Commands::Config {
+            show,
+            interactive,
+            wizard,
+            export,
+            ..
+        } => {
+            let opens_an_editor = *interactive || *wizard;
+            let only_shows = *show && !opens_an_editor;
+            let only_reads = *export || only_shows;
+            !only_reads
+        }
+        _ => true,
+    }
+}
+
 fn sync_newly_mapped_projects() -> Result<()> {
     let repository_is_ready = is_initialized()?;
     if !repository_is_ready {
         return Ok(());
     }
     println!();
-    let synced = sync::sync_bidirectional(None, None, false, false, VerbosityLevel::Normal);
+    let synced = sync::sync_bidirectional(None, false, false, VerbosityLevel::Normal);
     let Err(error) = synced else {
         return Ok(());
     };

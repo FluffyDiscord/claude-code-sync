@@ -15,10 +15,8 @@ use super::summary_cache::{CachedSummary, SummaryCache};
 pub(crate) const LARGE_FILE_WARNING_THRESHOLD: u64 = 10 * 1024 * 1024;
 
 pub(crate) fn claude_home_dir() -> Result<PathBuf> {
-    if let Ok(override_dir) = std::env::var("CLAUDE_CODE_SYNC_CLAUDE_DIR") {
-        if !override_dir.is_empty() {
-            return Ok(PathBuf::from(override_dir));
-        }
+    if let Some(override_dir) = crate::config::read_path_env("CLAUDE_CODE_SYNC_CLAUDE_DIR")? {
+        return Ok(override_dir);
     }
     let home = dirs::home_dir().context("Failed to get home directory")?;
     Ok(home.join(".claude"))

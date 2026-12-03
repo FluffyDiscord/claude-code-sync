@@ -16,6 +16,7 @@ const TAKE_REMOTE: &str = "remote";
 const KEEP_LOCAL: &str = "local";
 const MERGE_EXTERNALLY: &str = "merge";
 const STOP_THE_PULL: &str = "stop";
+const QUOTE_CHARACTERS: [char; 2] = ['"', '\''];
 
 pub fn resolve_overwrite(
     merge_tool: &str,
@@ -25,7 +26,7 @@ pub fn resolve_overwrite(
     remote_bytes: &[u8],
 ) -> Result<Option<Vec<u8>>> {
     let mut options = vec![TAKE_REMOTE, KEEP_LOCAL];
-    if !merge_tool.trim().is_empty() {
+    if has_merge_tool(merge_tool) {
         options.push(MERGE_EXTERNALLY);
     }
 
@@ -61,8 +62,7 @@ pub fn resolve_conflict(
 ) -> Result<ConflictChoice> {
     let mut options = vec![TAKE_REMOTE, KEEP_LOCAL];
     let both_machines_have_it = file.local.is_some() && file.remote.is_some();
-    let has_merge_tool = !merge_tool.trim().is_empty();
-    if both_machines_have_it && has_merge_tool {
+    if both_machines_have_it && has_merge_tool(merge_tool) {
         options.push(MERGE_EXTERNALLY);
     }
     options.push(STOP_THE_PULL);
@@ -91,6 +91,29 @@ pub fn resolve_conflict(
     }
 }
 
+pub fn has_merge_tool(merge_tool: &str) -> bool {
+    !merge_tool.trim().is_empty()
+}
+
+pub fn describe_starting_option(prefer_merge_tool: bool, has_merge_tool: bool) -> String {
+    let when_merge_is_offered = pick_starting_option(prefer_merge_tool, has_merge_tool);
+    let when_merge_is_not_offered = pick_starting_option(prefer_merge_tool, false);
+    let is_always_the_same = when_merge_is_offered == when_merge_is_not_offered;
+    if is_always_the_same {
+        return when_merge_is_offered.to_string();
+    }
+    format!("{when_merge_is_offered} when it's offered, otherwise {when_merge_is_not_offered}")
+}
+
+fn pick_starting_option(prefer_merge_tool: bool, offers_merge: bool) -> &'static str {
+    let starts_on_merge = prefer_merge_tool && offers_merge;
+    if starts_on_merge {
+        MERGE_EXTERNALLY
+    } else {
+        KEEP_LOCAL
+    }
+}
+
 fn describe_conflict(file: &ConflictedFile) -> &'static str {
     match (&file.local, &file.remote) {
         (None, None) => "renamed on both sides",
@@ -106,17 +129,12 @@ fn ask(
     prefer_merge_tool: bool,
     fallback: &'static str,
 ) -> &'static str {
-    let merge_position = options
+    let offers_merge = options.contains(&MERGE_EXTERNALLY);
+    let first_choice = pick_starting_option(prefer_merge_tool, offers_merge);
+    let starting_cursor = options
         .iter()
-        .position(|option| *option == MERGE_EXTERNALLY);
-    let local_position = options
-        .iter()
-        .position(|option| *option == KEEP_LOCAL)
+        .position(|option| *option == first_choice)
         .unwrap_or_default();
-    let starting_cursor = match merge_position {
-        Some(position) if prefer_merge_tool => position,
-        _ => local_position,
-    };
 
     Select::new(question, options)
         .with_starting_cursor(starting_cursor)
@@ -160,10 +178,10 @@ pub fn merge(
         .set_modified(before_any_save)?;
     let output_written_at = read_modified_time(&output);
 
-    let mut parts = merge_tool.split_whitespace();
-    let program = parts.next().context("merge_tool is empty")?;
+    let command_words = split_command(merge_tool)?;
+    let (program, arguments) = command_words.split_first().context("merge_tool is empty")?;
     let mut child = Command::new(program)
-        .args(parts)
+        .args(arguments)
         .arg(&local_pane)
         .arg(&remote_pane)
         .arg(&base_pane)
@@ -224,6 +242,40 @@ pub fn merge(
     let _ = child.wait();
 
     Ok(outcome)
+}
+
+pub fn split_command(command: &str) -> Result<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut is_in_word = false;
+    let mut open_quote = None;
+    for character in command.chars() {
+        match open_quote {
+            Some(quote) if character == quote => open_quote = None,
+            Some(_) => word.push(character),
+            None if QUOTE_CHARACTERS.contains(&character) => {
+                open_quote = Some(character);
+                is_in_word = true;
+            }
+            None if character.is_whitespace() => {
+                if is_in_word {
+                    words.push(std::mem::take(&mut word));
+                }
+                is_in_word = false;
+            }
+            None => {
+                word.push(character);
+                is_in_word = true;
+            }
+        }
+    }
+    if open_quote.is_some() {
+        anyhow::bail!("merge_tool has an unclosed quote: {command}");
+    }
+    if is_in_word {
+        words.push(word);
+    }
+    Ok(words)
 }
 
 fn read_modified_time(path: &Path) -> Option<std::time::SystemTime> {

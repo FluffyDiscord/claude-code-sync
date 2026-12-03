@@ -2,14 +2,12 @@
 name = "claude-code-sync"
 version = "0.5.7"
 edition = "2021"
-authors = ["Claude Code User"]
+publish = false
 description = "Sync Claude Code conversation history with git repositories"
 license = "MIT"
 repository = "https://github.com/FluffyDiscord/claude-code-sync"
 homepage = "https://github.com/FluffyDiscord/claude-code-sync"
 readme = "README.md"
-keywords = ["claude", "claude-code", "sync", "git", "cli"]
-categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
 clap = { version = "4.6.1", features = ["derive"] }
@@ -20,42 +18,41 @@ anyhow = "1.0.102"
 time ={ version = "0.3", features = ["formatting", "parsing", "macros", "local-offset", "serde-well-known"] }
 walkdir = "2.5"
 ignore = "0.4"
-# Summarizing a machine's transcripts is CPU-bound and per-file independent;
-# one core took 20 seconds over 12k of them.
 rayon = "1.11"
 colored = "3.1.1"
 dirs = "7.0.0"
 uuid = { version = "1.23.3", features = ["v4"] }
 base64 = "0.23.1"
-# Without `fuzzy`: it pulls the archived fuzzy-matcher. Typing in a select
-# filters by substring instead.
+# `fuzzy` stays off: it pulls fuzzy-matcher, which deny.toml bans. Typing in a
+# select filters by substring instead.
 inquire = { version = "0.9.4", default-features = false, features = ["crossterm"] }
 log = "0.4.33"
-env_logger = "0.11.10"
+env_logger = { version = "0.11.10", default-features = false }
 tempfile = "3.27.0"
 sha2 = "0.11.0"
 semver = "1.0.28"
 self-replace = "1.5.0"
 indicatif = { version = "0.18.6", features = ["rayon"] }
 
-# `self-update` networking and archive handling. Release assets are .tar.gz
-# everywhere except Windows, which ships .zip.
 [target.'cfg(not(windows))'.dependencies]
 ureq = { version = "3.4.2", default-features = false, features = ["rustls"] }
 flate2 = "1.1.10"
 tar = "0.4.46"
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["fs"] }
+
 # schannel instead of rustls: ring needs clang to build for aarch64-pc-windows-msvc.
 [target.'cfg(windows)'.dependencies]
 ureq = { version = "3.4.2", default-features = false, features = ["native-tls"] }
 zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 serial_test = "4.0.1"
 
-# Used by bin/release.sh for local cross-builds: optimized for size. `release`
-# stays untouched, so `cargo install` and the release artifacts CI publishes
-# keep the crate's own settings.
+# Size-optimized profile for bin/release.sh. Keep these settings out of `release`:
+# `cargo install` and CI's release assets build with it.
 [profile.dist]
 inherits = "release"
 opt-level = "z"

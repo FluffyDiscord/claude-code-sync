@@ -46,7 +46,6 @@ impl PushPlan {
     }
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Default)]
 pub struct PushReport {
     pub added: usize,
@@ -334,6 +333,25 @@ fn print_moves(label: &str, moves: &[(String, String)]) {
     }
 }
 
+fn build_push_commit_message(session_count: usize, artifact_count: usize) -> String {
+    let counted_parts: Vec<String> = [(session_count, "session"), (artifact_count, "artifact")]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, noun)| match count {
+            1 => format!("1 {noun}"),
+            _ => format!("{count} {noun}s"),
+        })
+        .collect();
+    let pushed_at = crate::datetime::format_utc(
+        time::OffsetDateTime::now_utc(),
+        crate::datetime::DATE_SECONDS_UTC,
+    );
+    if counted_parts.is_empty() {
+        return format!("Sync at {pushed_at}");
+    }
+    format!("Sync {} at {pushed_at}", counted_parts.join(", "))
+}
+
 fn push_to_origin(repo: &GitRepo, branch_name: &str) -> Result<()> {
     println!("  {} to remote...", "Pushing".cyan());
     repo.push("origin", branch_name)?;
@@ -354,7 +372,6 @@ fn ask_to_push() -> Result<bool> {
 pub fn push_history(
     commit_message: Option<&str>,
     push_remote: bool,
-    branch: Option<&str>,
     exclude_attachments: bool,
     interactive: bool,
     verbosity: crate::VerbosityLevel,
@@ -364,7 +381,6 @@ pub fn push_history(
     push_history_with_confirmation(
         commit_message,
         push_remote,
-        branch,
         exclude_attachments,
         confirm,
         verbosity,
@@ -375,7 +391,6 @@ pub fn push_history(
 pub fn push_history_with_confirmation(
     commit_message: Option<&str>,
     push_remote: bool,
-    branch: Option<&str>,
     exclude_attachments: bool,
     confirm: Option<PushConfirmation>,
     verbosity: crate::VerbosityLevel,
@@ -408,10 +423,12 @@ pub fn push_history_with_confirmation(
 
     let claude_dir = claude_projects_dir()?;
 
-    let branch_name = branch
-        .map(|s| s.to_string())
-        .or_else(|| repo.current_branch().ok())
-        .unwrap_or_else(|| "main".to_string());
+    let pushes_to_remote = push_remote && state.has_remote;
+    let branch_name = if pushes_to_remote {
+        repo.checked_out_branch()?
+    } else {
+        repo.current_branch()?
+    };
 
     println!("  {} conversation sessions...", "Discovering".cyan());
     let home = dirs::home_dir().context("Failed to get home directory")?;
@@ -589,14 +606,11 @@ pub fn push_history_with_confirmation(
             );
         }
 
-        let default_message = format!(
-            "Sync {} sessions at {}",
-            sessions.len(),
-            crate::datetime::format_utc(
-                time::OffsetDateTime::now_utc(),
-                crate::datetime::DATE_SECONDS_UTC
-            )
-        );
+        let changed_artifact_count = artifact_report.total_added()
+            + artifact_report.total_modified()
+            + artifact_report.total_deleted();
+        let default_message =
+            build_push_commit_message(added_count + modified_count, changed_artifact_count);
         let message = commit_message.unwrap_or(&default_message);
 
         println!("  {} changes...", "Committing".cyan());
@@ -630,11 +644,7 @@ pub fn push_history_with_confirmation(
     }
 
     let mut remote_push = Ok(());
-    let pushes_to_remote = push_remote && state.has_remote;
-    let on_detached_head = branch_name.is_empty();
-    if pushes_to_remote && on_detached_head {
-        log::warn!("Failed to push: the sync repository has no branch checked out");
-    } else if pushes_to_remote {
+    if pushes_to_remote {
         let has_unpushed_commits = repo.has_unpushed_commits("origin", &branch_name)?;
         if has_unpushed_commits {
             remote_push = push_to_origin(&repo, &branch_name);

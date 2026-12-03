@@ -1,13 +1,16 @@
 mod common;
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 
 use claude_code_sync::filter::FilterConfig;
 use claude_code_sync::git::GitRepo;
+use claude_code_sync::live_file;
 use claude_code_sync::purge::{self, PurgePlan, DEFAULT_RETENTION_DAYS};
-use claude_code_sync::sync::{sync_bidirectional, SyncState};
+use claude_code_sync::sync::{sync_bidirectional, MultiRepoState};
 use claude_code_sync::VerbosityLevel;
 use common::EnvRestore;
 use serial_test::serial;
@@ -369,6 +372,82 @@ fn a_line_written_right_before_a_transcript_is_deleted_keeps_it() {
     assert_eq!(files_left.len(), 4, "{files_left:?}");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_line_written_through_a_handle_opened_before_the_purge_keeps_the_session() {
+    let machines = Machines::new();
+    let (resumed, stored) = machines.pushed("resumed", 400);
+    let plan = machines.plan(DEFAULT_RETENTION_DAYS);
+    assert_eq!(plan.targets.len(), 1);
+    let opened_before_the_purge = fs::OpenOptions::new().append(true).open(&resumed).unwrap();
+    let mut session = std::process::Command::new("cat")
+        .stdin(std::process::Stdio::piped())
+        .stdout(opened_before_the_purge)
+        .spawn()
+        .unwrap();
+
+    let report = purge::apply(&plan).unwrap();
+    let mut session_input = session.stdin.take().unwrap();
+    session_input
+        .write_all(entry("resumed", "u2", 0).as_bytes())
+        .unwrap();
+    drop(session_input);
+    session.wait().unwrap();
+
+    assert_eq!(report.changed, vec!["resumed".to_string()]);
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    let kept = fs::read_to_string(&resumed).unwrap();
+    assert!(kept.contains("\"u1\"") && kept.contains("\"u2\""), "{kept}");
+    assert!(stored.is_file());
+}
+
+#[test]
+fn a_purge_killed_midway_leaves_every_file_at_its_own_name_or_gone() {
+    for killed_at_step in 1..=4 {
+        let machines = Machines::new();
+        let (old, stored) = machines.pushed("old-session", 400);
+        for transcript in [&old, &stored] {
+            let tool_result = transcript
+                .parent()
+                .unwrap()
+                .join("old-session/tool-results/out.txt");
+            fs::create_dir_all(tool_result.parent().unwrap()).unwrap();
+            fs::write(tool_result, "output").unwrap();
+        }
+        machines.commit();
+        let plan = machines.plan(DEFAULT_RETENTION_DAYS);
+        assert_eq!(plan.targets.len(), 1);
+        let planned: HashSet<PathBuf> = plan.targets[0]
+            .files
+            .iter()
+            .map(|file| file.path.clone())
+            .collect();
+
+        let mut steps = 0;
+        let killed = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            purge::apply_with(&plan, |_| {
+                steps += 1;
+                if steps == killed_at_step {
+                    panic!("killed before step {killed_at_step}");
+                }
+            })
+        }));
+        assert!(killed.is_err(), "the purge ran past step {killed_at_step}");
+        live_file::put_back_files_set_aside(machines.local(), usize::MAX);
+
+        let stranded: Vec<PathBuf> = [machines.local().to_path_buf(), machines.stored()]
+            .iter()
+            .flat_map(walkdir::WalkDir::new)
+            .map(|entry| entry.unwrap().into_path())
+            .filter(|path| path.is_file() && !planned.contains(path))
+            .collect();
+        assert!(
+            stranded.is_empty(),
+            "killed before step {killed_at_step}, stranded: {stranded:?}"
+        );
+    }
+}
+
 #[test]
 fn a_file_written_into_a_session_after_the_check_keeps_the_session() {
     let machines = Machines::new();
@@ -514,16 +593,9 @@ impl SyncMachine {
         let config = root.path().join("cfg/claude-code-sync");
         fs::create_dir_all(home.join(".claude/projects")).unwrap();
         fs::create_dir_all(&config).unwrap();
-        let state = SyncState {
-            sync_repo_path: sync_repo.to_path_buf(),
-            has_remote: false,
-            is_cloned_repo: false,
-        };
-        fs::write(
-            config.join("state.json"),
-            serde_json::to_string_pretty(&state).unwrap(),
-        )
-        .unwrap();
+        MultiRepoState::new_default_repo(sync_repo.to_path_buf(), false)
+            .save_to(&config.join("state.json"))
+            .unwrap();
         fs::write(
             config.join("config.toml"),
             toml::to_string_pretty(filter).unwrap(),
@@ -556,7 +628,7 @@ fn sync_keeps_an_old_transcript_it_never_pushed() {
     let excluded = claude_code_sync::project_map::encode_project_path(&machine.home.join("secret"));
     let never_pushed = transcript(&machine.projects(), &excluded, "old-secret", 400);
 
-    sync_bidirectional(None, None, false, false, VerbosityLevel::Quiet).unwrap();
+    sync_bidirectional(None, false, false, VerbosityLevel::Quiet).unwrap();
 
     assert!(never_pushed.is_file(), "no commit ever held it");
 }
@@ -574,7 +646,7 @@ fn sync_skips_the_purge_while_the_sync_repo_has_uncommitted_changes() {
     machines.commit();
     let uncommitted = transcript(&machines.stored(), PROJECT, "recent", 3);
 
-    sync_bidirectional(None, None, false, false, VerbosityLevel::Quiet).unwrap();
+    sync_bidirectional(None, false, false, VerbosityLevel::Quiet).unwrap();
 
     let repo = GitRepo::open(machines.repo.path()).unwrap();
     assert!(!repo.has_changes().unwrap(), "the push committed them");

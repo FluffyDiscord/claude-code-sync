@@ -25,6 +25,12 @@ pub enum ConflictChoice {
 
 pub type ConflictResolver<'a> = &'a dyn Fn(&ConflictedFile) -> Result<ConflictChoice>;
 
+pub(crate) fn build_git_command() -> Command {
+    let mut command = Command::new("git");
+    command.env("GIT_OPTIONAL_LOCKS", "0");
+    command
+}
+
 pub fn is_repo(path: &Path) -> bool {
     path.join(".git").exists()
 }
@@ -51,7 +57,7 @@ impl GitRepo {
         std::fs::create_dir_all(path)
             .with_context(|| format!("Failed to create directory '{}'", path.display()))?;
 
-        let output = Command::new("git")
+        let output = build_git_command()
             .args(["init"])
             .current_dir(path)
             .output()
@@ -64,11 +70,11 @@ impl GitRepo {
             ));
         }
 
-        let _ = Command::new("git")
+        let _ = build_git_command()
             .args(["config", "user.name", "Claude Code Sync"])
             .current_dir(path)
             .output();
-        let _ = Command::new("git")
+        let _ = build_git_command()
             .args(["config", "user.email", "claude-code-sync@local"])
             .current_dir(path)
             .output();
@@ -83,7 +89,7 @@ impl GitRepo {
             })?;
         }
 
-        let output = Command::new("git")
+        let output = build_git_command()
             .args([
                 "clone",
                 "--filter=blob:none",
@@ -105,11 +111,7 @@ impl GitRepo {
     }
 
     fn run_git(&self, args: &[&str]) -> Result<String> {
-        let output = Command::new("git")
-            .args(args)
-            .current_dir(&self.workdir)
-            .output()
-            .with_context(|| format!("Failed to run 'git {}'", args.join(" ")))?;
+        let output = self.git_output(args)?;
 
         if !output.status.success() {
             return Err(anyhow!(
@@ -128,7 +130,7 @@ impl GitRepo {
     }
 
     fn run_git_with_progress(&self, args: &[&str]) -> Result<()> {
-        let mut child = Command::new("git")
+        let mut child = build_git_command()
             .args(args)
             .arg("--progress")
             .current_dir(&self.workdir)
@@ -154,7 +156,7 @@ impl GitRepo {
     }
 
     fn git_output(&self, args: &[&str]) -> Result<std::process::Output> {
-        Command::new("git")
+        build_git_command()
             .args(args)
             .current_dir(&self.workdir)
             .output()
@@ -274,7 +276,7 @@ impl GitRepo {
     }
 
     fn git_succeeds(&self, args: &[&str]) -> bool {
-        Command::new("git")
+        build_git_command()
             .args(args)
             .current_dir(&self.workdir)
             .output()
@@ -284,6 +286,20 @@ impl GitRepo {
 
     pub fn current_branch(&self) -> Result<String> {
         self.run_git(&["branch", "--show-current"])
+    }
+
+    pub fn checked_out_branch(&self) -> Result<String> {
+        let branch_name = self.current_branch()?;
+        let on_detached_head = branch_name.is_empty();
+        if on_detached_head {
+            return Err(anyhow!(
+                "The sync repository has no branch checked out (detached HEAD), so there is \
+                 no branch to sync with origin. Check its branch out with \
+                 `git -C {} switch <branch>`, then run this again.",
+                self.workdir.display()
+            ));
+        }
+        Ok(branch_name)
     }
 
     pub fn has_unpushed_commits(&self, remote: &str, branch: &str) -> Result<bool> {
@@ -427,7 +443,7 @@ impl GitRepo {
     }
 
     fn adopt_remote_default_branch(&self, remote: &str) -> Result<()> {
-        let listing = Command::new("git")
+        let listing = build_git_command()
             .args(["ls-remote", "--symref", remote, "HEAD"])
             .env("GIT_TERMINAL_PROMPT", "0")
             .current_dir(&self.workdir)

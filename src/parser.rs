@@ -235,6 +235,21 @@ impl ConversationSession {
         Ok(())
     }
 
+    pub(crate) fn read_summarized_content(&self) -> Result<Vec<u8>> {
+        let path = &self.file_path;
+        let file =
+            File::open(path).with_context(|| format!("Failed to open file: {}", path.display()))?;
+        let mut content = Vec::new();
+        file.take(self.summarized_bytes)
+            .read_to_end(&mut content)
+            .with_context(|| format!("Failed to read {}", path.display()))?;
+        Ok(content)
+    }
+
+    pub(crate) fn summarized_bytes(&self) -> u64 {
+        self.summarized_bytes
+    }
+
     pub fn latest_timestamp(&self) -> Option<&str> {
         self.latest_timestamp.as_deref()
     }
@@ -317,6 +332,15 @@ fn hash_entry(entry: &ConversationEntry, hasher: &mut ContentHasher) {
     if let Err(error) = serialized {
         log::warn!("Hashing an entry that would not serialize: {error}");
     }
+}
+
+pub(crate) fn hash_content(content: &[u8], path: &Path) -> Result<String> {
+    let mut hasher = ContentHasher::new();
+    for_each_entry_in(content, path, |entry, _| {
+        hash_entry(&entry, &mut hasher);
+        Ok(())
+    })?;
+    Ok(hasher.finish())
 }
 
 fn for_each_entry<F>(path: &Path, visit: F) -> Result<u64>
@@ -462,7 +486,7 @@ fn write_entries_with<L: JsonLine>(
     let outcome = live_file::rewrite_with(path, add_missing_entries, on_step)?;
     match outcome {
         Outcome::Written => Ok(true),
-        Outcome::Kept => Ok(false),
+        Outcome::Kept | Outcome::LinkTargetMissing => Ok(false),
         Outcome::KeptChanging => Err(report_busy(path, ends_in_line_being_written)),
     }
 }
@@ -565,7 +589,7 @@ pub fn append_missing_lines_keeping_every_line<L: JsonLine>(
     let outcome = live_file::rewrite(path, add_missing_lines)?;
     match outcome {
         Outcome::Written => Ok(true),
-        Outcome::Kept => Ok(false),
+        Outcome::Kept | Outcome::LinkTargetMissing => Ok(false),
         Outcome::KeptChanging => Err(report_busy(path, false)),
     }
 }

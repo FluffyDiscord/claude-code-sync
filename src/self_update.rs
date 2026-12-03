@@ -243,6 +243,7 @@ fn restart(exe: &Path) -> Result<()> {
 
     #[cfg(not(unix))]
     {
+        crate::run_lock::release_before_restart();
         let status = command
             .status()
             .with_context(|| format!("failed to restart {}", exe.display()))?;

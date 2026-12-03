@@ -11,7 +11,7 @@ pub fn is_installed() -> bool {
 }
 
 pub fn init(repo_path: &Path) -> Result<()> {
-    let output = Command::new("git")
+    let output = super::build_git_command()
         .args(["lfs", "install", "--local"])
         .current_dir(repo_path)
         .output()

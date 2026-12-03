@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use super::snapshot::Snapshot;
 use crate::history::{OperationHistory, OperationType};
+use crate::VerbosityLevel;
 
 #[derive(Debug)]
 pub struct UndoPreview {
@@ -35,13 +36,6 @@ fn print_file_list(title: &str, files: &[String], limit: usize) {
             (files.len() - limit).to_string().dimmed()
         );
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VerbosityLevel {
-    Quiet,
-    Normal,
-    Verbose,
 }
 
 impl UndoPreview {
@@ -271,49 +265,17 @@ pub fn preview_undo_pull(history_path: Option<PathBuf>) -> Result<UndoPreview> {
 pub fn preview_undo_push(history_path: Option<PathBuf>) -> Result<UndoPreview> {
     let history = OperationHistory::from_path(history_path)?;
 
-    let last_push = history
-        .get_last_operation_by_type(OperationType::Push)
-        .ok_or_else(|| anyhow!("No push operation found in history to undo"))?;
-
-    if let Some(ref hash) = last_push.commit_hash {
-        return Ok(UndoPreview {
-            operation_type: OperationType::Push,
-            operation_timestamp: last_push.timestamp,
-            branch: last_push.branch.clone(),
-            affected_files: Vec::new(),
-            conversation_count: last_push.affected_conversations.len(),
-            commit_hash: Some(hash.clone()),
-            snapshot_timestamp: None,
-            files_to_delete: Vec::new(),
-            files_changed_since_pull: Vec::new(),
-        });
-    }
-
-    let snapshot_path = last_push.snapshot_path.as_ref().ok_or_else(|| {
-        anyhow!(
-            "No commit hash or snapshot found for last push operation. \
-                Cannot undo."
-        )
-    })?;
-
-    if !snapshot_path.exists() {
-        return Err(anyhow!(
-            "Snapshot file not found: {}. \
-            The snapshot may have been deleted.",
-            snapshot_path.display()
-        ));
-    }
-
-    let snapshot = Snapshot::load_from_disk(snapshot_path)?;
+    let (last_push, commit_hash) = super::operations::find_undoable_push(&history)?;
+    let commit_hash = commit_hash.to_string();
 
     Ok(UndoPreview {
         operation_type: OperationType::Push,
         operation_timestamp: last_push.timestamp,
-        branch: snapshot.branch.clone(),
+        branch: last_push.branch.clone(),
         affected_files: Vec::new(),
         conversation_count: last_push.affected_conversations.len(),
-        commit_hash: snapshot.git_commit_hash.clone(),
-        snapshot_timestamp: Some(snapshot.timestamp),
+        commit_hash: Some(commit_hash),
+        snapshot_timestamp: None,
         files_to_delete: Vec::new(),
         files_changed_since_pull: Vec::new(),
     })

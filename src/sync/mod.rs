@@ -122,14 +122,12 @@ pub(crate) fn commit_sync_attributes(
 
 pub fn sync_bidirectional(
     commit_message: Option<&str>,
-    branch: Option<&str>,
     exclude_attachments: bool,
     interactive: bool,
     verbosity: crate::VerbosityLevel,
 ) -> Result<()> {
     sync_confirmed_by(
         commit_message,
-        branch,
         exclude_attachments,
         interactive,
         verbosity,
@@ -139,7 +137,6 @@ pub fn sync_bidirectional(
 
 fn sync_confirmed_by(
     commit_message: Option<&str>,
-    branch: Option<&str>,
     exclude_attachments: bool,
     interactive: bool,
     verbosity: crate::VerbosityLevel,
@@ -153,8 +150,7 @@ fn sync_confirmed_by(
         println!("{}", "Step 1: Pulling remote changes...".bold());
     }
 
-    let pull_outcome =
-        pull::pull_history_confirmed_by(true, branch, interactive, verbosity, confirm_pull)?;
+    let pull_outcome = pull::pull_history_confirmed_by(true, interactive, verbosity, confirm_pull)?;
     if pull_outcome == PullOutcome::Declined {
         println!("{}", "Sync stopped before pushing.".yellow());
         return Ok(());
@@ -174,7 +170,6 @@ fn sync_confirmed_by(
     push_history(
         commit_message,
         true,
-        branch,
         exclude_attachments,
         interactive,
         verbosity,
@@ -251,15 +246,10 @@ mod tests {
         let repo = GitRepo::init(&repo_path).unwrap();
         commit_sync_attributes(&repo, &repo_path).unwrap();
 
-        let state = SyncState {
-            sync_repo_path: repo_path.clone(),
-            has_remote: false,
-            is_cloned_repo: false,
-        };
-
-        let _state_path = crate::config::ConfigManager::ensure_config_dir().unwrap();
         let state_file = crate::config::ConfigManager::state_file_path().unwrap();
-        std::fs::write(&state_file, serde_json::to_string(&state).unwrap()).unwrap();
+        MultiRepoState::new_default_repo(repo_path.clone(), false)
+            .save_to(&state_file)
+            .unwrap();
 
         let result = set_remote("origin", "https://github.com/user/repo.git");
         assert!(result.is_ok());
@@ -350,16 +340,9 @@ mod tests {
         std::fs::create_dir_all(local_transcript.parent().unwrap()).unwrap();
         std::fs::write(&local_transcript, format!("{first_line}{local_line}")).unwrap();
         std::fs::create_dir_all(config.join("claude-code-sync")).unwrap();
-        let state = SyncState {
-            sync_repo_path: sync_path.clone(),
-            has_remote: true,
-            is_cloned_repo: false,
-        };
-        std::fs::write(
-            config.join("claude-code-sync/state.json"),
-            serde_json::to_string_pretty(&state).unwrap(),
-        )
-        .unwrap();
+        MultiRepoState::new_default_repo(sync_path.clone(), true)
+            .save_to(&config.join("claude-code-sync/state.json"))
+            .unwrap();
         let filter = FilterConfig {
             mapped_projects_only: false,
             ..Default::default()
@@ -375,7 +358,6 @@ mod tests {
         let decline = || -> Result<bool> { Ok(false) };
 
         let synced = sync_confirmed_by(
-            None,
             None,
             false,
             false,
@@ -396,30 +378,5 @@ mod tests {
         assert_eq!(sync_head_after, sync_head_before);
         assert_eq!(remote_head_after, remote_head_before);
         assert_eq!(local_after, format!("{first_line}{local_line}"));
-    }
-
-    #[test]
-    fn test_filter_with_attachments() {
-        let filter = FilterConfig {
-            exclude_attachments: true,
-            ..Default::default()
-        };
-
-        assert!(filter.should_include(Path::new("session.jsonl")));
-        assert!(filter.should_include(Path::new("/path/to/session.jsonl")));
-
-        assert!(!filter.should_include(Path::new("image.png")));
-        assert!(!filter.should_include(Path::new("document.pdf")));
-        assert!(!filter.should_include(Path::new("archive.zip")));
-        assert!(!filter.should_include(Path::new("/path/to/file.jpg")));
-    }
-
-    #[test]
-    fn test_filter_without_attachments_exclusion() {
-        let filter = FilterConfig::default();
-
-        assert!(filter.should_include(Path::new("session.jsonl")));
-        assert!(filter.should_include(Path::new("image.png")));
-        assert!(filter.should_include(Path::new("document.pdf")));
     }
 }

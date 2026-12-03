@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use crate::config::ConfigManager;
 
 pub const INIT_CONFIG_FILE_NAME: &str = ".claude-code-sync-init.toml";
+const GIT_URL_PREFIXES: [&str; 4] = ["https://", "http://", "git@", "ssh://"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InitConfig {
@@ -56,8 +57,7 @@ impl InitConfig {
     }
 
     pub fn load_default() -> Result<Option<Self>> {
-        if let Ok(path) = std::env::var("CLAUDE_CODE_SYNC_INIT_CONFIG") {
-            let path = PathBuf::from(&path);
+        if let Some(path) = crate::config::read_path_env("CLAUDE_CODE_SYNC_INIT_CONFIG")? {
             if path.exists() {
                 log::info!(
                     "Loading init config from CLAUDE_CODE_SYNC_INIT_CONFIG: {}",
@@ -89,10 +89,7 @@ impl InitConfig {
     fn validate(&self) -> Result<()> {
         if let Some(ref url) = self.remote_url {
             if !is_valid_git_url(url) {
-                return Err(anyhow::anyhow!(
-                    "Invalid git URL '{}'. Must start with 'https://', 'http://', 'git@', or 'ssh://'",
-                    url
-                ));
+                return Err(build_invalid_git_url_error(url));
             }
         }
 
@@ -191,9 +188,7 @@ pub fn run_onboarding() -> Result<OnboardingConfig> {
                 .context("Failed to get remote URL")?;
 
             if !is_valid_git_url(&url) {
-                return Err(anyhow::anyhow!(
-                    "Invalid git URL. Must start with 'https://', 'http://', or 'git@'"
-                ));
+                return Err(build_invalid_git_url_error(&url));
             }
 
             let clone_loc = Select::new(
@@ -243,9 +238,7 @@ pub fn run_onboarding() -> Result<OnboardingConfig> {
                     .context("Failed to get remote URL")?;
 
                 if !is_valid_git_url(&url) {
-                    return Err(anyhow::anyhow!(
-                        "Invalid git URL. Must start with 'https://', 'http://', or 'git@'"
-                    ));
+                    return Err(build_invalid_git_url_error(&url));
                 }
 
                 Some(url)
@@ -334,10 +327,17 @@ fn prompt_artifact_categories() -> Result<crate::artifacts::registry::ArtifactTo
 }
 
 fn is_valid_git_url(url: &str) -> bool {
-    url.starts_with("https://")
-        || url.starts_with("http://")
-        || url.starts_with("git@")
-        || url.starts_with("ssh://")
+    GIT_URL_PREFIXES
+        .iter()
+        .any(|prefix| url.starts_with(prefix))
+}
+
+fn build_invalid_git_url_error(url: &str) -> anyhow::Error {
+    let accepted_prefixes = GIT_URL_PREFIXES.map(|prefix| format!("'{prefix}'"));
+    anyhow::anyhow!(
+        "Invalid git URL '{url}'. Must start with one of: {}",
+        accepted_prefixes.join(", ")
+    )
 }
 
 fn expand_tilde(path: &str) -> Result<PathBuf> {

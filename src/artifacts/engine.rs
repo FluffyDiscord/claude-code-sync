@@ -319,6 +319,7 @@ enum MergeOutcome {
     Written(usize),
     AlreadyMerged,
     KeptChanging,
+    LinkTargetMissing,
 }
 
 fn write_merged(
@@ -350,7 +351,56 @@ fn write_merged_with(
         }
         live_file::Outcome::Kept => Ok(MergeOutcome::AlreadyMerged),
         live_file::Outcome::KeptChanging => Ok(MergeOutcome::KeptChanging),
+        live_file::Outcome::LinkTargetMissing => Ok(MergeOutcome::LinkTargetMissing),
     }
+}
+
+fn write_planned_with(
+    path: &Path,
+    content: &[u8],
+    planned_hash: &Option<String>,
+    mode_source: &Path,
+    on_step: impl FnMut(live_file::Step),
+) -> Result<bool> {
+    let mut changed_after_planning = false;
+    let replace_unless_changed = |held: Option<&[u8]>| {
+        let held_hash = held.map(tracked::hash_content);
+        changed_after_planning = held_hash != *planned_hash;
+        if changed_after_planning {
+            return Ok(live_file::Edit::Keep);
+        }
+        Ok(live_file::Edit::Replace(content.to_vec()))
+    };
+
+    let outcome = live_file::rewrite_with(path, replace_unless_changed, on_step)?;
+    if changed_after_planning {
+        warn_kept_after_planning(path);
+        return Ok(false);
+    }
+    if outcome == live_file::Outcome::KeptChanging {
+        warn_kept_changing(path);
+        return Ok(false);
+    }
+    if outcome == live_file::Outcome::LinkTargetMissing {
+        return Ok(false);
+    }
+    align_executable_bit(path, mode_source);
+    Ok(true)
+}
+
+fn write_planned(
+    path: &Path,
+    content: &[u8],
+    planned_hash: &Option<String>,
+    mode_source: &Path,
+) -> Result<bool> {
+    write_planned_with(
+        path,
+        content,
+        planned_hash,
+        mode_source,
+        live_file::wait_for_late_writers,
+    )
 }
 
 fn hash_of_file(path: &Path) -> Option<String> {
@@ -1431,12 +1481,16 @@ pub fn apply_pull(plan: &PullPlan, interactive: bool) -> Result<ArtifactReport> 
 
     for write in &plan.creates {
         let bytes = machine_bytes(descriptor(write.category), &plan.tokens, &write.repo_path)?;
-        if changed_since_planned(&write.local_path, &write.local_hash) {
-            warn_kept_after_planning(&write.local_path);
+        let written = write_planned(
+            &write.local_path,
+            &bytes,
+            &write.local_hash,
+            &write.repo_path,
+        )?;
+        if !written {
             counts_for(&mut by_category, write.category).skipped += 1;
             continue;
         }
-        write_atomic(&write.local_path, &bytes, &write.repo_path)?;
         counts_for(&mut by_category, write.category).added += 1;
         report.record(
             write.category,
@@ -1466,12 +1520,16 @@ pub fn apply_pull(plan: &PullPlan, interactive: bool) -> Result<ArtifactReport> 
         } else {
             bytes
         };
-        if changed_since_planned(&write.local_path, &write.local_hash) {
-            warn_kept_after_planning(&write.local_path);
+        let written = write_planned(
+            &write.local_path,
+            &bytes,
+            &write.local_hash,
+            &write.repo_path,
+        )?;
+        if !written {
             counts_for(&mut by_category, write.category).skipped += 1;
             continue;
         }
-        write_atomic(&write.local_path, &bytes, &write.repo_path)?;
         counts_for(&mut by_category, write.category).modified += 1;
         report.record(
             write.category,
@@ -1516,12 +1574,16 @@ pub fn apply_pull(plan: &PullPlan, interactive: bool) -> Result<ArtifactReport> 
         if local_already_holds_it {
             continue;
         }
-        if changed_since_planned(&write.local_path, &write.local_hash) {
-            warn_kept_after_planning(&write.local_path);
+        let written = write_planned(
+            &write.local_path,
+            &bytes,
+            &write.local_hash,
+            &write.repo_path,
+        )?;
+        if !written {
             counts_for(&mut by_category, write.category).skipped += 1;
             continue;
         }
-        write_atomic(&write.local_path, &bytes, &write.repo_path)?;
         counts_for(&mut by_category, write.category).modified += 1;
         report.record(
             write.category,
@@ -1554,6 +1616,10 @@ pub fn apply_pull(plan: &PullPlan, interactive: bool) -> Result<ArtifactReport> 
                 counts_for(&mut by_category, write.category).skipped += 1;
                 continue;
             }
+            MergeOutcome::LinkTargetMissing => {
+                counts_for(&mut by_category, write.category).skipped += 1;
+                continue;
+            }
         };
         let counts = counts_for(&mut by_category, write.category);
         counts.modified += 1;
@@ -1581,20 +1647,34 @@ pub fn apply_pull(plan: &PullPlan, interactive: bool) -> Result<ArtifactReport> 
         }
     }
 
+    let mut confirmed_deletes = Vec::new();
     for delete in &plan.deletes {
         if prompt_overwrites && !confirm_deletion(&delete.local_path) {
             counts_for(&mut by_category, delete.category).skipped += 1;
             continue;
         }
-        let still_here = delete.local_path.is_file();
-        let removed = if still_here {
-            live_file::remove_unless_changed(&delete.local_path, |set_aside| {
-                !changed_since_planned(set_aside, &delete.local_hash)
-            })?
-        } else {
-            true
-        };
-        if !removed {
+        confirmed_deletes.push(delete);
+    }
+    let still_here: Vec<_> = confirmed_deletes
+        .iter()
+        .filter(|delete| delete.local_path.is_file())
+        .collect();
+    let still_here_paths: Vec<&Path> = still_here
+        .iter()
+        .map(|delete| delete.local_path.as_path())
+        .collect();
+    let removed = live_file::remove_unless_changed(&still_here_paths, |index, set_aside| {
+        !changed_since_planned(set_aside, &still_here[index].local_hash)
+    })?;
+    let kept: std::collections::HashSet<&Path> = still_here_paths
+        .iter()
+        .zip(removed)
+        .filter(|(_, removed)| !removed)
+        .map(|(path, _)| *path)
+        .collect();
+    for delete in confirmed_deletes {
+        let is_kept = kept.contains(delete.local_path.as_path());
+        if is_kept {
             warn_kept_after_planning(&delete.local_path);
             counts_for(&mut by_category, delete.category).skipped += 1;
             continue;
@@ -1767,6 +1847,87 @@ mod tests {
         assert!(merged.contains("\"local\""), "{merged}");
         assert!(merged.contains("\"remote\""), "{merged}");
         assert!(merged.contains("\"live session\""), "{merged}");
+    }
+
+    #[test]
+    fn an_edit_saved_while_a_pulled_file_replaces_it_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("settings.json");
+        fs::write(&settings, "{\"local\":1}\n").unwrap();
+        let planned_hash = hash_of_file(&settings);
+        let mut saved = false;
+        let save_like_claude_code = |step| {
+            if step != live_file::Step::BeforeReplace || saved {
+                return;
+            }
+            saved = true;
+            let staged = dir.path().join("settings.json.tmp");
+            fs::write(&staged, "{\"edited\":1}\n").unwrap();
+            fs::rename(&staged, &settings).unwrap();
+        };
+
+        let written = write_planned_with(
+            &settings,
+            b"{\"remote\":1}\n",
+            &planned_hash,
+            &settings,
+            save_like_claude_code,
+        )
+        .unwrap();
+
+        assert!(!written);
+        assert_eq!(fs::read_to_string(&settings).unwrap(), "{\"edited\":1}\n");
+    }
+
+    #[test]
+    fn a_file_created_here_while_the_pull_creates_it_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = dir.path().join("agents").join("reviewer.md");
+        let pulled = dir.path().join("repo-reviewer.md");
+        fs::write(&pulled, "pulled\n").unwrap();
+        let mut created = false;
+        let create_like_claude_code = |step| {
+            if step != live_file::Step::BeforeWrite || created {
+                return;
+            }
+            created = true;
+            fs::create_dir_all(agent.parent().unwrap()).unwrap();
+            fs::write(&agent, "written here\n").unwrap();
+        };
+
+        let written =
+            write_planned_with(&agent, b"pulled\n", &None, &pulled, create_like_claude_code)
+                .unwrap();
+
+        assert!(created);
+        assert!(!written);
+        assert_eq!(fs::read_to_string(&agent).unwrap(), "written here\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pulled_file_behind_a_symlink_goes_to_the_link_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let dotfiles = dir.path().join("dotfiles");
+        let claude_dir = dir.path().join("claude");
+        fs::create_dir_all(&dotfiles).unwrap();
+        fs::create_dir_all(&claude_dir).unwrap();
+        let target = dotfiles.join("settings.json");
+        let settings = claude_dir.join("settings.json");
+        fs::write(&target, "{\"local\":1}\n").unwrap();
+        std::os::unix::fs::symlink(&target, &settings).unwrap();
+        let planned_hash = hash_of_file(&settings);
+
+        let written =
+            write_planned(&settings, b"{\"remote\":1}\n", &planned_hash, &target).unwrap();
+
+        assert!(written);
+        let is_link = fs::symlink_metadata(&settings)
+            .unwrap()
+            .file_type()
+            .is_symlink();
+        assert!(is_link, "the pull replaced the link with a regular file");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "{\"remote\":1}\n");
     }
 
     #[test]

@@ -7,8 +7,8 @@ use std::sync::{Mutex, Once};
 
 use claude_code_sync::artifacts::registry::ArtifactToggles;
 use claude_code_sync::filter::FilterConfig;
-use claude_code_sync::history::OperationHistory;
-use claude_code_sync::sync::{pull_history, push_history, sync_bidirectional, SyncState};
+use claude_code_sync::history::{OperationHistory, OperationType};
+use claude_code_sync::sync::{pull_history, push_history, sync_bidirectional, MultiRepoState};
 use claude_code_sync::VerbosityLevel;
 use common::EnvRestore;
 use serial_test::serial;
@@ -28,16 +28,9 @@ impl Machine {
         fs::create_dir_all(home.join(".claude")).unwrap();
         fs::create_dir_all(config.join("claude-code-sync")).unwrap();
 
-        let state = SyncState {
-            sync_repo_path: sync_repo.to_path_buf(),
-            has_remote: false,
-            is_cloned_repo: false,
-        };
-        fs::write(
-            config.join("claude-code-sync/state.json"),
-            serde_json::to_string_pretty(&state).unwrap(),
-        )
-        .unwrap();
+        MultiRepoState::new_default_repo(sync_repo.to_path_buf(), false)
+            .save_to(&config.join("claude-code-sync/state.json"))
+            .unwrap();
 
         let filter = FilterConfig {
             sync_artifacts: ArtifactToggles::all_enabled(),
@@ -65,16 +58,9 @@ impl Machine {
     }
 
     fn use_remote(&self, sync_repo: &Path) {
-        let state = SyncState {
-            sync_repo_path: sync_repo.to_path_buf(),
-            has_remote: true,
-            is_cloned_repo: false,
-        };
-        fs::write(
-            self.config.join("claude-code-sync/state.json"),
-            serde_json::to_string_pretty(&state).unwrap(),
-        )
-        .unwrap();
+        MultiRepoState::new_default_repo(sync_repo.to_path_buf(), true)
+            .save_to(&self.config.join("claude-code-sync/state.json"))
+            .unwrap();
     }
 
     fn write_filter(&self, filter: &FilterConfig) {
@@ -139,7 +125,6 @@ fn test_full_pipeline_push_pull_undo_across_two_machines() {
     let report = push_history(
         Some("e2e initial"),
         false,
-        None,
         false,
         false,
         VerbosityLevel::Quiet,
@@ -167,7 +152,7 @@ fn test_full_pipeline_push_pull_undo_across_two_machines() {
     let machine_b = Machine::new(repo.path());
     machine_b.activate();
 
-    pull_history(false, None, false, VerbosityLevel::Quiet).unwrap();
+    pull_history(false, false, VerbosityLevel::Quiet).unwrap();
     let b = machine_b.claude();
     assert_eq!(
         fs::read(b.join("settings.json")).unwrap(),
@@ -207,7 +192,7 @@ fn test_full_pipeline_push_pull_undo_across_two_machines() {
         "the transcript the pull added is removed"
     );
 
-    pull_history(false, None, false, VerbosityLevel::Quiet).unwrap();
+    pull_history(false, false, VerbosityLevel::Quiet).unwrap();
     assert!(b.join("settings.json").is_file());
 }
 
@@ -222,7 +207,6 @@ fn push_transcript_from_another_machine(repo: &Path) {
     push_history(
         Some("from another machine"),
         false,
-        None,
         false,
         false,
         VerbosityLevel::Quiet,
@@ -249,7 +233,7 @@ fn test_undo_pull_keeps_a_pulled_transcript_continued_after_the_pull() {
 
     let machine = Machine::new(repo.path());
     machine.activate();
-    pull_history(false, None, false, VerbosityLevel::Quiet).unwrap();
+    pull_history(false, false, VerbosityLevel::Quiet).unwrap();
     let continued = format!("{REMOTE_TRANSCRIPT}{LOCAL_TRANSCRIPT}");
     let pulled = write_transcript(&machine, &continued);
 
@@ -277,7 +261,7 @@ fn test_undo_pull_removes_the_remote_copy_saved_beside_a_conflict() {
     common::make_unmergeable_behind_the_summary_cache(&machine.claude().join("projects"), &local);
     let unmergeable = fs::read(&local).unwrap();
 
-    pull_history(false, None, false, VerbosityLevel::Quiet).unwrap();
+    pull_history(false, false, VerbosityLevel::Quiet).unwrap();
     let copies: Vec<PathBuf> = fs::read_dir(
         machine
             .config
@@ -314,7 +298,7 @@ fn test_undo_pull_removes_only_the_pulled_lines_of_a_transcript_continued_after_
     let machine = Machine::new(repo.path());
     machine.activate();
     let local = write_transcript(&machine, LOCAL_TRANSCRIPT);
-    pull_history(false, None, false, VerbosityLevel::Quiet).unwrap();
+    pull_history(false, false, VerbosityLevel::Quiet).unwrap();
     let merged = fs::read_to_string(&local).unwrap();
     assert_ne!(
         merged, LOCAL_TRANSCRIPT,
@@ -348,7 +332,6 @@ fn test_undo_pull_after_a_failed_pull_removes_what_it_wrote() {
     push_history(
         Some("from another machine"),
         false,
-        None,
         false,
         false,
         VerbosityLevel::Quiet,
@@ -360,7 +343,7 @@ fn test_undo_pull_after_a_failed_pull_removes_what_it_wrote() {
     let skills_blocker = machine.claude().join("skills");
     fs::write(&skills_blocker, b"a file where the skills directory goes").unwrap();
 
-    let pulled = pull_history(false, None, false, VerbosityLevel::Quiet);
+    let pulled = pull_history(false, false, VerbosityLevel::Quiet);
     assert!(pulled.is_err(), "the skill can't be written under a file");
     let transcript = machine.claude().join(PULLED_TRANSCRIPT);
     assert!(transcript.is_file(), "the pull wrote the transcript first");
@@ -388,7 +371,7 @@ fn test_pull_keeps_a_local_transcript_it_cannot_read() {
     let unparseable = "not a transcript\n";
     let local = write_transcript(&machine, unparseable);
 
-    pull_history(false, None, false, VerbosityLevel::Quiet).unwrap();
+    pull_history(false, false, VerbosityLevel::Quiet).unwrap();
 
     assert_eq!(fs::read_to_string(&local).unwrap(), unparseable);
 }
@@ -404,24 +387,8 @@ fn test_full_pipeline_second_push_creates_no_commit() {
     machine.activate();
     seed_full_claude_home(&machine.claude());
 
-    push_history(
-        Some("first"),
-        false,
-        None,
-        false,
-        false,
-        VerbosityLevel::Quiet,
-    )
-    .unwrap();
-    let report = push_history(
-        Some("second"),
-        false,
-        None,
-        false,
-        false,
-        VerbosityLevel::Quiet,
-    )
-    .unwrap();
+    push_history(Some("first"), false, false, false, VerbosityLevel::Quiet).unwrap();
+    let report = push_history(Some("second"), false, false, false, VerbosityLevel::Quiet).unwrap();
 
     assert_eq!(report.added, 0);
     assert_eq!(report.modified, 0);
@@ -429,6 +396,38 @@ fn test_full_pipeline_second_push_creates_no_commit() {
     assert_eq!(report.artifacts.total_modified(), 0);
     let log = git(repo.path(), &["log", "--oneline"]);
     assert_eq!(log.lines().count(), 1, "no empty second commit: {log}");
+}
+
+#[test]
+#[serial]
+fn undo_push_resets_the_sync_repo_to_the_commit_the_push_recorded() {
+    let _restore = EnvRestore::capture();
+    let repo = TempDir::new().unwrap();
+    init_git_repo(repo.path());
+
+    let machine = Machine::new(repo.path());
+    machine.activate();
+    seed_full_claude_home(&machine.claude());
+
+    push_history(Some("first"), false, false, false, VerbosityLevel::Quiet).unwrap();
+    let first_push_commit = git(repo.path(), &["rev-parse", "HEAD"]);
+    fs::write(machine.claude().join("CLAUDE.md"), b"# changed memory\n").unwrap();
+    push_history(Some("second"), false, false, false, VerbosityLevel::Quiet).unwrap();
+    let second_push_commit = git(repo.path(), &["rev-parse", "HEAD"]);
+    assert_ne!(second_push_commit, first_push_commit);
+
+    let history = OperationHistory::load().unwrap();
+    let last_push = history
+        .get_last_operation_by_type(OperationType::Push)
+        .unwrap();
+    assert_eq!(
+        last_push.commit_hash.as_deref(),
+        Some(first_push_commit.trim())
+    );
+
+    claude_code_sync::undo::undo_push(repo.path(), None).unwrap();
+
+    assert_eq!(git(repo.path(), &["rev-parse", "HEAD"]), first_push_commit);
 }
 
 #[test]
@@ -484,7 +483,7 @@ fn test_push_sends_every_transcript_while_pull_takes_only_mapped_projects() {
     .unwrap();
     fs::write(unmapped.join("memory/MEMORY.md"), b"# other memory\n").unwrap();
 
-    let first = push_history(Some("A"), true, None, false, false, VerbosityLevel::Quiet).unwrap();
+    let first = push_history(Some("A"), true, false, false, VerbosityLevel::Quiet).unwrap();
     assert_eq!(first.added, 2, "mapped and unmapped transcripts pushed");
     let tracked = git(&repo_a, &["ls-files"]);
     assert!(
@@ -514,7 +513,7 @@ fn test_push_sends_every_transcript_while_pull_takes_only_mapped_projects() {
     machine_b.write_filter(&mapped_only);
     let b_webapp = machine_b.claude().join("projects/-home-user-webapp");
     fs::create_dir_all(&b_webapp).unwrap();
-    pull_history(true, None, false, VerbosityLevel::Quiet).unwrap();
+    pull_history(true, false, VerbosityLevel::Quiet).unwrap();
 
     assert!(b_webapp.join("aaaa-1111.jsonl").is_file());
     assert!(!machine_b.claude().join(&own_unmapped).exists());
@@ -524,10 +523,10 @@ fn test_push_sends_every_transcript_while_pull_takes_only_mapped_projects() {
         "{\"type\":\"user\",\"sessionId\":\"cccc-3333\",\"uuid\":\"u3\",\"timestamp\":\"2025-01-03T00:00:00Z\",\"cwd\":\"/home/user/webapp\"}\n",
     )
     .unwrap();
-    push_history(Some("B"), true, None, false, false, VerbosityLevel::Quiet).unwrap();
+    push_history(Some("B"), true, false, false, VerbosityLevel::Quiet).unwrap();
 
     machine_a.activate();
-    pull_history(true, None, false, VerbosityLevel::Quiet).unwrap();
+    pull_history(true, false, VerbosityLevel::Quiet).unwrap();
     assert!(
         repo_a
             .join(format!("{own_unmapped}/bbbb-2222.jsonl"))
@@ -535,7 +534,7 @@ fn test_push_sends_every_transcript_while_pull_takes_only_mapped_projects() {
         "a pull keeps this machine's unmapped transcripts checked out"
     );
 
-    let second = push_history(Some("A2"), true, None, false, false, VerbosityLevel::Quiet).unwrap();
+    let second = push_history(Some("A2"), true, false, false, VerbosityLevel::Quiet).unwrap();
     assert_eq!(second.added, 0, "unmapped transcript is not re-added");
     assert_eq!(second.modified, 0);
 }
@@ -550,13 +549,13 @@ fn test_mapping_a_project_moves_its_repo_copy_under_the_id() {
     let machine_a = Machine::new(repo.path());
     machine_a.activate();
     seed_full_claude_home(&machine_a.claude());
-    push_history(Some("A"), false, None, false, false, VerbosityLevel::Quiet).unwrap();
+    push_history(Some("A"), false, false, false, VerbosityLevel::Quiet).unwrap();
     let tracked = git(repo.path(), &["ls-files"]);
     assert!(tracked.contains("projects/-home-user-webapp/memory/MEMORY.md"));
 
     let machine_b = Machine::new(repo.path());
     machine_b.activate();
-    pull_history(false, None, false, VerbosityLevel::Quiet).unwrap();
+    pull_history(false, false, VerbosityLevel::Quiet).unwrap();
     let b_webapp = machine_b.claude().join("projects/-home-user-webapp");
     assert!(b_webapp.join("memory/MEMORY.md").is_file());
 
@@ -569,7 +568,7 @@ fn test_mapping_a_project_moves_its_repo_copy_under_the_id() {
         .insert("webapp".to_string(), PathBuf::from("/home/user/webapp"));
     machine_a.activate();
     machine_a.write_filter(&mapped);
-    push_history(Some("A2"), false, None, false, false, VerbosityLevel::Quiet).unwrap();
+    push_history(Some("A2"), false, false, false, VerbosityLevel::Quiet).unwrap();
 
     let tracked = git(repo.path(), &["ls-files"]);
     assert!(
@@ -584,7 +583,7 @@ fn test_mapping_a_project_moves_its_repo_copy_under_the_id() {
     }
 
     let local_webapp = machine_a.claude().join("projects/-home-user-webapp");
-    pull_history(false, None, false, VerbosityLevel::Quiet).unwrap();
+    pull_history(false, false, VerbosityLevel::Quiet).unwrap();
     assert!(local_webapp.join("aaaa-1111.jsonl").is_file());
     assert_eq!(
         fs::read(local_webapp.join("memory/MEMORY.md")).unwrap(),
@@ -592,14 +591,14 @@ fn test_mapping_a_project_moves_its_repo_copy_under_the_id() {
     );
 
     machine_b.activate();
-    pull_history(false, None, false, VerbosityLevel::Quiet).unwrap();
+    pull_history(false, false, VerbosityLevel::Quiet).unwrap();
     assert!(
         b_webapp.join("memory/MEMORY.md").is_file(),
         "a machine without the mapping keeps the memory it synced before the move"
     );
 
     machine_b.write_filter(&mapped);
-    pull_history(false, None, false, VerbosityLevel::Quiet).unwrap();
+    pull_history(false, false, VerbosityLevel::Quiet).unwrap();
     assert!(b_webapp.join("aaaa-1111.jsonl").is_file());
     assert!(
         b_webapp.join("memory/MEMORY.md").is_file(),
@@ -617,7 +616,7 @@ fn test_full_pipeline_sync_converges_prompt_history() {
     let machine_a = Machine::new(repo.path());
     machine_a.activate();
     seed_full_claude_home(&machine_a.claude());
-    push_history(Some("A"), false, None, false, false, VerbosityLevel::Quiet).unwrap();
+    push_history(Some("A"), false, false, false, VerbosityLevel::Quiet).unwrap();
 
     let machine_b = Machine::new(repo.path());
     machine_b.activate();
@@ -626,10 +625,10 @@ fn test_full_pipeline_sync_converges_prompt_history() {
         history_line(2000, "from B"),
     )
     .unwrap();
-    sync_bidirectional(Some("B sync"), None, false, false, VerbosityLevel::Quiet).unwrap();
+    sync_bidirectional(Some("B sync"), false, false, VerbosityLevel::Quiet).unwrap();
 
     machine_a.activate();
-    pull_history(false, None, false, VerbosityLevel::Quiet).unwrap();
+    pull_history(false, false, VerbosityLevel::Quiet).unwrap();
 
     let a_history = fs::read_to_string(machine_a.claude().join("history.jsonl")).unwrap();
     let b_history = fs::read_to_string(machine_b.claude().join("history.jsonl")).unwrap();
@@ -662,13 +661,13 @@ fn test_undo_pull_removes_pulled_prompts_and_keeps_prompts_typed_since() {
         history_line(2000, "from B"),
     )
     .unwrap();
-    push_history(Some("B"), false, None, false, false, VerbosityLevel::Quiet).unwrap();
+    push_history(Some("B"), false, false, false, VerbosityLevel::Quiet).unwrap();
 
     let machine_a = Machine::new(repo.path());
     machine_a.activate();
     let a_history = machine_a.claude().join("history.jsonl");
     fs::write(&a_history, history_line(1000, "from A")).unwrap();
-    pull_history(false, None, false, VerbosityLevel::Quiet).unwrap();
+    pull_history(false, false, VerbosityLevel::Quiet).unwrap();
     assert!(fs::read_to_string(&a_history).unwrap().contains("from B"));
     let typed_since = history_line(3000, "typed since the pull");
     let mut after_pull = fs::read_to_string(&a_history).unwrap();
@@ -696,15 +695,7 @@ fn test_sync_keeps_local_edits_and_deletions_made_since_the_last_sync() {
     seed_full_claude_home(&claude);
     fs::create_dir_all(claude.join("skills/review")).unwrap();
     fs::write(claude.join("skills/review/SKILL.md"), b"# review\n").unwrap();
-    push_history(
-        Some("first"),
-        false,
-        None,
-        false,
-        false,
-        VerbosityLevel::Quiet,
-    )
-    .unwrap();
+    push_history(Some("first"), false, false, false, VerbosityLevel::Quiet).unwrap();
 
     fs::write(
         claude.join("skills/deploy/SKILL.md"),
@@ -712,7 +703,7 @@ fn test_sync_keeps_local_edits_and_deletions_made_since_the_last_sync() {
     )
     .unwrap();
     fs::remove_file(claude.join("skills/review/SKILL.md")).unwrap();
-    sync_bidirectional(Some("sync"), None, false, false, VerbosityLevel::Quiet).unwrap();
+    sync_bidirectional(Some("sync"), false, false, VerbosityLevel::Quiet).unwrap();
 
     assert_eq!(
         fs::read(claude.join("skills/deploy/SKILL.md")).unwrap(),
@@ -752,21 +743,21 @@ fn test_pull_takes_what_only_the_remote_changed_and_the_later_dates() {
     let a = machine_a.claude();
     write_skill(&a, "remote-only", "v1\n");
     write_skill(&a, "dates", "updated: 2026-01-01T00:00:00Z\n");
-    push_history(Some("A1"), false, None, false, false, VerbosityLevel::Quiet).unwrap();
+    push_history(Some("A1"), false, false, false, VerbosityLevel::Quiet).unwrap();
 
     let machine_b = Machine::new(repo.path());
     machine_b.activate();
     let b = machine_b.claude();
-    pull_history(false, None, false, VerbosityLevel::Quiet).unwrap();
+    pull_history(false, false, VerbosityLevel::Quiet).unwrap();
     write_skill(&b, "dates", "updated: 2026-01-03T00:00:00Z\n");
 
     machine_a.activate();
     write_skill(&a, "remote-only", "v2 from A\n");
     write_skill(&a, "dates", "updated: 2026-01-02T00:00:00Z\n");
-    push_history(Some("A2"), false, None, false, false, VerbosityLevel::Quiet).unwrap();
+    push_history(Some("A2"), false, false, false, VerbosityLevel::Quiet).unwrap();
 
     machine_b.activate();
-    pull_history(false, None, false, VerbosityLevel::Quiet).unwrap();
+    pull_history(false, false, VerbosityLevel::Quiet).unwrap();
 
     assert_eq!(
         fs::read_to_string(skill(&b, "remote-only")).unwrap(),
@@ -836,13 +827,13 @@ fn test_pull_warns_once_for_a_project_this_machine_never_mapped() {
         .project_map
         .insert("webapp".to_string(), PathBuf::from("/home/user/webapp"));
     machine_a.write_filter(&mapped);
-    push_history(Some("A"), false, None, false, false, VerbosityLevel::Quiet).unwrap();
+    push_history(Some("A"), false, false, false, VerbosityLevel::Quiet).unwrap();
     assert!(repo.path().join("projects/webapp").is_dir());
 
     let machine_b = Machine::new(repo.path());
     machine_b.activate();
     reset_collected_warnings();
-    pull_history(false, None, false, VerbosityLevel::Quiet).unwrap();
+    pull_history(false, false, VerbosityLevel::Quiet).unwrap();
 
     let warnings = collected_warnings_since_reset();
     let unplaceable = lines_about_unplaceable_files(&warnings);
@@ -868,7 +859,7 @@ fn test_pull_warns_once_for_a_project_this_machine_never_mapped() {
     warn_each.warn_each_skipped_file = true;
     machine_b.write_filter(&warn_each);
     reset_collected_warnings();
-    pull_history(false, None, false, VerbosityLevel::Quiet).unwrap();
+    pull_history(false, false, VerbosityLevel::Quiet).unwrap();
 
     let warnings = collected_warnings_since_reset();
     assert_eq!(
@@ -897,15 +888,7 @@ fn test_answering_no_to_push_leaves_the_repo_and_tracked_record_untouched() {
     machine.activate();
     let claude = machine.claude();
     seed_full_claude_home(&claude);
-    push_history(
-        Some("first"),
-        false,
-        None,
-        false,
-        false,
-        VerbosityLevel::Quiet,
-    )
-    .unwrap();
+    push_history(Some("first"), false, false, false, VerbosityLevel::Quiet).unwrap();
     let record = claude_code_sync::artifacts::tracked::record_path(&claude);
     let record_before = fs::read(&record).unwrap();
 
@@ -919,7 +902,6 @@ fn test_answering_no_to_push_leaves_the_repo_and_tracked_record_untouched() {
     let report = claude_code_sync::sync::push::push_history_with_confirmation(
         Some("declined"),
         false,
-        None,
         false,
         Some(|| Ok(false)),
         VerbosityLevel::Quiet,
@@ -964,15 +946,7 @@ fn test_rejected_remote_push_fails_the_sync_after_committing_locally() {
     machine.activate();
     let claude = machine.claude();
     seed_full_claude_home(&claude);
-    push_history(
-        Some("first"),
-        true,
-        None,
-        false,
-        false,
-        VerbosityLevel::Quiet,
-    )
-    .unwrap();
+    push_history(Some("first"), true, false, false, VerbosityLevel::Quiet).unwrap();
 
     let hook = origin.join("hooks/pre-receive");
     fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
@@ -982,7 +956,7 @@ fn test_rejected_remote_push_fails_the_sync_after_committing_locally() {
         fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
     }
     fs::write(claude.join("settings.json"), b"{\"model\":\"sonnet\"}").unwrap();
-    let synced = sync_bidirectional(Some("rejected"), None, false, false, VerbosityLevel::Quiet);
+    let synced = sync_bidirectional(Some("rejected"), false, false, VerbosityLevel::Quiet);
 
     let error = format!("{:#}", synced.expect_err("a rejected push fails the sync"));
     assert!(error.contains("pushing to origin/"), "{error}");
@@ -993,15 +967,7 @@ fn test_rejected_remote_push_fails_the_sync_after_committing_locally() {
     assert_eq!(count_push_operations(), 2, "the push is recorded for undo");
 
     fs::remove_file(&hook).unwrap();
-    push_history(
-        Some("retry"),
-        true,
-        None,
-        false,
-        false,
-        VerbosityLevel::Quiet,
-    )
-    .unwrap();
+    push_history(Some("retry"), true, false, false, VerbosityLevel::Quiet).unwrap();
 
     assert_eq!(
         git(&origin, &["rev-parse", "main"]),
@@ -1019,7 +985,7 @@ fn a_push_that_drops_the_transcript_lfs_rule_commits_the_real_transcript() {
     let machine = Machine::new(repo.path());
     machine.activate();
     seed_full_claude_home(&machine.claude());
-    push_history(Some("A"), false, None, false, false, VerbosityLevel::Quiet).unwrap();
+    push_history(Some("A"), false, false, false, VerbosityLevel::Quiet).unwrap();
 
     let transcript = "projects/-home-user-webapp/aaaa-1111.jsonl";
     let content = fs::read_to_string(repo.path().join(transcript)).unwrap();
@@ -1047,7 +1013,7 @@ fn a_push_that_drops_the_transcript_lfs_rule_commits_the_real_transcript() {
     let stored_as_pointer = git(repo.path(), &["show", &format!("HEAD:{transcript}")]);
     assert_ne!(stored_as_pointer, content);
 
-    push_history(Some("B"), false, None, false, false, VerbosityLevel::Quiet).unwrap();
+    push_history(Some("B"), false, false, false, VerbosityLevel::Quiet).unwrap();
 
     let committed = git(repo.path(), &["show", &format!("HEAD:{transcript}")]);
     assert_eq!(committed, content);
@@ -1062,7 +1028,7 @@ fn a_transcript_lfs_rule_an_older_version_added_back_rereads_only_transcripts() 
     let machine = Machine::new(repo.path());
     machine.activate();
     seed_full_claude_home(&machine.claude());
-    push_history(Some("A"), false, None, false, false, VerbosityLevel::Quiet).unwrap();
+    push_history(Some("A"), false, false, false, VerbosityLevel::Quiet).unwrap();
 
     let image = "projects/-home-user-webapp/diagram.png";
     assert!(repo.path().join(image).exists());
@@ -1096,7 +1062,7 @@ fn a_transcript_lfs_rule_an_older_version_added_back_rereads_only_transcripts() 
     assert!(cleaned_by_the_older_version.contains(image));
     fs::remove_file(&cleaned_log).unwrap();
 
-    push_history(Some("B"), false, None, false, false, VerbosityLevel::Quiet).unwrap();
+    push_history(Some("B"), false, false, false, VerbosityLevel::Quiet).unwrap();
 
     let cleaned_by_the_push = fs::read_to_string(&cleaned_log).unwrap_or_default();
     assert_eq!(cleaned_by_the_push, "");
@@ -1116,7 +1082,7 @@ fn a_push_sets_an_unreadable_history_aside_instead_of_overwriting_it() {
     let config_dir = machine.config.join("claude-code-sync");
     fs::write(config_dir.join("operation-history.json"), "not json").unwrap();
 
-    push_history(Some("A"), false, None, false, false, VerbosityLevel::Quiet).unwrap();
+    push_history(Some("A"), false, false, false, VerbosityLevel::Quiet).unwrap();
 
     let set_aside: Vec<String> = fs::read_dir(&config_dir)
         .unwrap()
@@ -1130,4 +1096,78 @@ fn a_push_sets_an_unreadable_history_aside_instead_of_overwriting_it() {
     assert_eq!(set_aside, vec!["not json".to_string()]);
     let history = OperationHistory::load().unwrap();
     assert_eq!(history.len(), 1, "the push starts a new history");
+}
+
+const LEFT_BEHIND_BY_A_RUN: [&str; 5] = [
+    "projects/-home-user-webapp/aaaa-1111.jsonl.sync-kept-AbC123",
+    "projects/-home-user-webapp/aaaa-1111.jsonl.sync-aside",
+    "projects/-home-user-webapp/memory/MEMORY.md.sync-replaced",
+    "skills/deploy/SKILL.md.sync-kept-XyZ789",
+    "skills/deploy/SKILL.md.sync-aside",
+];
+
+const USER_FILE_NAMED_LIKE_A_LEFT_BEHIND_COPY: &str =
+    "skills/deploy.sync-aside-tool/x.sync-kept-notes.md";
+
+fn list_tracked_with_sync_names(tracked: &str) -> Vec<&str> {
+    tracked
+        .lines()
+        .filter(|path| path.contains(".sync-"))
+        .collect()
+}
+
+fn list_names_left_behind(root: &Path) -> Vec<String> {
+    let mut names: Vec<String> = walkdir::WalkDir::new(root)
+        .into_iter()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".sync-"))
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+#[serial]
+fn copies_a_run_left_beside_a_file_are_neither_pushed_nor_pulled() {
+    let _restore = EnvRestore::capture();
+    let repo = TempDir::new().unwrap();
+    init_git_repo(repo.path());
+    let machine_a = Machine::new(repo.path());
+    machine_a.activate();
+    seed_full_claude_home(&machine_a.claude());
+    for name in LEFT_BEHIND_BY_A_RUN {
+        fs::write(machine_a.claude().join(name), "left behind\n").unwrap();
+    }
+    let user_file = machine_a
+        .claude()
+        .join(USER_FILE_NAMED_LIKE_A_LEFT_BEHIND_COPY);
+    fs::create_dir_all(user_file.parent().unwrap()).unwrap();
+    fs::write(&user_file, "written by the user\n").unwrap();
+
+    push_history(Some("A"), false, false, false, VerbosityLevel::Quiet).unwrap();
+
+    let tracked = git(repo.path(), &["ls-files"]);
+    assert_eq!(
+        list_tracked_with_sync_names(&tracked),
+        ["artifacts/skills/deploy.sync-aside-tool/x.sync-kept-notes.md"]
+    );
+
+    for name in LEFT_BEHIND_BY_A_RUN {
+        let in_repo = name.replacen("skills/", "artifacts/skills/", 1);
+        fs::write(repo.path().join(in_repo), "pushed by an older version\n").unwrap();
+    }
+    git(repo.path(), &["add", "-A"]);
+    git(repo.path(), &["commit", "-m", "older version"]);
+    let tracked = git(repo.path(), &["ls-files"]);
+    assert_eq!(list_tracked_with_sync_names(&tracked).len(), 6, "{tracked}");
+    let machine_b = Machine::new(repo.path());
+    machine_b.activate();
+
+    pull_history(false, false, VerbosityLevel::Quiet).unwrap();
+
+    assert!(machine_b.claude().join("skills/deploy/SKILL.md").is_file());
+    assert_eq!(
+        list_names_left_behind(&machine_b.claude()),
+        ["deploy.sync-aside-tool", "x.sync-kept-notes.md"]
+    );
 }

@@ -10,10 +10,10 @@ use claude_code_sync::history::{
     ConversationSummary, OperationHistory, OperationType, SyncOperation,
 };
 use claude_code_sync::parser::ConversationSession;
-use claude_code_sync::sync::SyncState;
-use claude_code_sync::undo::{undo_pull, undo_push, Snapshot};
+use claude_code_sync::sync::MultiRepoState;
+use claude_code_sync::undo::{undo_pull, Snapshot};
 
-const TEST_DATA_DIR: &str = "data";
+const TEST_DATA_DIR: &str = "tests/fixtures/data";
 
 fn copy_test_data(dest_projects_dir: &Path) -> anyhow::Result<()> {
     let test_data = Path::new(TEST_DATA_DIR);
@@ -47,17 +47,8 @@ fn copy_test_data(dest_projects_dir: &Path) -> anyhow::Result<()> {
 }
 
 fn create_test_sync_state(sync_repo_path: &Path, state_dir: &Path) -> anyhow::Result<PathBuf> {
-    let state = SyncState {
-        sync_repo_path: sync_repo_path.to_path_buf(),
-        has_remote: false,
-        is_cloned_repo: false,
-    };
-
     let state_file = state_dir.join("state.json");
-    fs::create_dir_all(state_dir)?;
-
-    let content = serde_json::to_string_pretty(&state)?;
-    fs::write(&state_file, content)?;
+    MultiRepoState::new_default_repo(sync_repo_path.to_path_buf(), false).save_to(&state_file)?;
 
     Ok(state_file)
 }
@@ -336,83 +327,6 @@ fn test_undo_pull_restores_files() {
         history_after_undo.len(),
         0,
         "Pull operation should be removed from history"
-    );
-
-    assert!(
-        !snapshot_path.exists(),
-        "Snapshot should be deleted after successful undo"
-    );
-}
-
-#[test]
-fn test_undo_push_resets_repo() {
-    let test_dir = TempDir::new().unwrap();
-    let history_path = test_dir.path().join("history.json");
-    let snapshots_dir = test_dir.path().join("snapshots");
-
-    let repo = GitRepo::init(test_dir.path()).unwrap();
-
-    let file1 = test_dir.path().join("file1.txt");
-    fs::write(&file1, "initial content").unwrap();
-    repo.stage_all().unwrap();
-    repo.commit("Initial commit").unwrap();
-
-    let initial_commit_hash = repo.current_commit_hash().unwrap();
-
-    let file2 = test_dir.path().join("file2.txt");
-    fs::write(&file2, "new content").unwrap();
-    repo.stage_all().unwrap();
-    repo.commit("Second commit").unwrap();
-
-    let second_commit_hash = repo.current_commit_hash().unwrap();
-    assert_ne!(initial_commit_hash, second_commit_hash);
-
-    let commit_hash = repo.current_commit_hash().ok();
-    let mut snapshot =
-        Snapshot::create(OperationType::Push, vec![&file2], commit_hash.as_deref()).unwrap();
-
-    snapshot.git_commit_hash = Some(initial_commit_hash.clone());
-    snapshot.branch = Some("master".to_string());
-
-    let snapshot_path = snapshot.save_to_disk(Some(&snapshots_dir)).unwrap();
-
-    let mut history = OperationHistory::from_path(Some(history_path.clone())).unwrap();
-
-    let conv_summary = ConversationSummary::new(
-        "test-session".to_string(),
-        "file2.txt".to_string(),
-        None,
-        1,
-        SyncOperation::Added,
-    )
-    .unwrap();
-
-    let mut push_record = claude_code_sync::history::OperationRecord::new(
-        OperationType::Push,
-        Some("master".to_string()),
-        vec![conv_summary],
-    );
-    push_record.snapshot_path = Some(snapshot_path.clone());
-
-    history.operations.insert(0, push_record);
-    history.save_to(Some(history_path.clone())).unwrap();
-
-    let current_hash_before_undo = repo.current_commit_hash().unwrap();
-    assert_eq!(current_hash_before_undo, second_commit_hash);
-
-    let result = undo_push(test_dir.path(), Some(history_path.clone())).unwrap();
-    assert!(result.contains("Successfully undone"));
-    assert!(result.contains(&initial_commit_hash[..8]));
-
-    let reopened_repo = GitRepo::open(test_dir.path()).unwrap();
-    let current_hash_after = reopened_repo.current_commit_hash().unwrap();
-    assert_eq!(current_hash_after, initial_commit_hash);
-
-    let history_after_undo = OperationHistory::from_path(Some(history_path)).unwrap();
-    assert_eq!(
-        history_after_undo.len(),
-        0,
-        "Push operation should be removed from history"
     );
 
     assert!(
@@ -910,16 +824,9 @@ fn test_keep_both_saves_each_projects_own_remote_copy_once() {
     let config = root.path().join("cfg");
     fs::create_dir_all(config.join("claude-code-sync")).unwrap();
     let repo = GitRepo::init(&repo_path).unwrap();
-    let state = SyncState {
-        sync_repo_path: repo_path.clone(),
-        has_remote: false,
-        is_cloned_repo: false,
-    };
-    fs::write(
-        config.join("claude-code-sync/state.json"),
-        serde_json::to_string_pretty(&state).unwrap(),
-    )
-    .unwrap();
+    MultiRepoState::new_default_repo(repo_path.clone(), false)
+        .save_to(&config.join("claude-code-sync/state.json"))
+        .unwrap();
     fs::write(
         config.join("claude-code-sync/config.toml"),
         toml::to_string_pretty(&common::every_project_filter()).unwrap(),
@@ -959,7 +866,7 @@ fn test_keep_both_saves_each_projects_own_remote_copy_once() {
         common::make_unmergeable_behind_the_summary_cache(&claude.join("projects"), &local_file);
     }
 
-    pull_history(false, None, false, VerbosityLevel::Quiet).unwrap();
+    pull_history(false, false, VerbosityLevel::Quiet).unwrap();
 
     let conflicts_dir = config.join("claude-code-sync/conflicts");
     for (project, remote_uuids) in projects {
@@ -1006,7 +913,7 @@ fn test_keep_both_saves_each_projects_own_remote_copy_once() {
     );
 
     std::thread::sleep(std::time::Duration::from_millis(1100));
-    pull_history(false, None, false, VerbosityLevel::Quiet).unwrap();
+    pull_history(false, false, VerbosityLevel::Quiet).unwrap();
 
     for (project, _) in projects {
         let copies = conflict_copies(&conflicts_dir.join(project));
@@ -1030,12 +937,7 @@ impl PullFixture {
     }
 
     fn pull(&self) -> anyhow::Result<claude_code_sync::sync::PullOutcome> {
-        claude_code_sync::sync::pull_history(
-            false,
-            None,
-            false,
-            claude_code_sync::VerbosityLevel::Quiet,
-        )
+        claude_code_sync::sync::pull_history(false, false, claude_code_sync::VerbosityLevel::Quiet)
     }
 }
 
@@ -1050,16 +952,9 @@ fn pull_fixture(
     let config = root.path().join("cfg");
     fs::create_dir_all(config.join("claude-code-sync")).unwrap();
     let repo = GitRepo::init(&repo_path).unwrap();
-    let state = SyncState {
-        sync_repo_path: repo_path.clone(),
-        has_remote: false,
-        is_cloned_repo: false,
-    };
-    fs::write(
-        config.join("claude-code-sync/state.json"),
-        serde_json::to_string_pretty(&state).unwrap(),
-    )
-    .unwrap();
+    MultiRepoState::new_default_repo(repo_path.clone(), false)
+        .save_to(&config.join("claude-code-sync/state.json"))
+        .unwrap();
     fs::write(
         config.join("claude-code-sync/config.toml"),
         toml::to_string_pretty(&filter).unwrap(),
@@ -1279,4 +1174,50 @@ fn undo_removes_a_transcript_two_repo_folders_created_in_one_pull() {
     undo_pull(None, None).unwrap();
 
     assert!(!fixture.local_file.exists());
+}
+
+fn run_built_binary(home: &Path, arguments: &[&str]) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_claude-code-sync"))
+        .env("HOME", home)
+        .env("CLAUDE_CODE_SYNC_CLAUDE_DIR", home.join("claude"))
+        .env("CLAUDE_CODE_SYNC_CONFIG_DIR", home.join("config"))
+        .args(arguments)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn a_second_run_stops_while_another_run_holds_the_lock() {
+    let home = TempDir::new().unwrap();
+    let sync_repo = home.path().join("repo");
+    copy_test_data(&home.path().join("claude/projects")).unwrap();
+    let initialized = run_built_binary(
+        home.path(),
+        &["init", "--local", sync_repo.to_str().unwrap()],
+    );
+    assert!(initialized.status.success(), "{initialized:?}");
+    let lock_path = home
+        .path()
+        .join("config/claude-code-sync/claude-code-sync.lock");
+    let other_run = fs::File::create(&lock_path).unwrap();
+    other_run.try_lock().unwrap();
+
+    let refused = run_built_binary(home.path(), &["push", "--push-remote", "false"]);
+
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(
+        stderr.contains("Another claude-code-sync run is in progress"),
+        "{stderr}"
+    );
+    assert_eq!(count_jsonl_files(&sync_repo), 0);
+
+    let previewed = run_built_binary(home.path(), &["purge", "--dry-run"]);
+    assert!(previewed.status.success(), "{previewed:?}");
+
+    drop(other_run);
+    let pushed = run_built_binary(home.path(), &["push", "--push-remote", "false"]);
+    assert!(pushed.status.success(), "{pushed:?}");
+    assert!(count_jsonl_files(&sync_repo) >= 5);
 }

@@ -29,7 +29,7 @@ pub mod merge_tool;
 
 pub mod later_timestamps;
 
-mod live_file;
+pub mod live_file;
 
 pub mod onboarding;
 
@@ -42,6 +42,8 @@ pub mod purge;
 pub mod progress;
 
 pub mod report;
+
+pub mod run_lock;
 
 pub mod self_update;
 

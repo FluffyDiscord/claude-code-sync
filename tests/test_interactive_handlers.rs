@@ -1,5 +1,5 @@
 use claude_code_sync::history::OperationType;
-use claude_code_sync::undo::{UndoPreview, VerbosityLevel as UndoVerbosity};
+use claude_code_sync::undo::UndoPreview;
 use claude_code_sync::VerbosityLevel;
 
 #[test]
@@ -37,7 +37,7 @@ fn test_undo_preview_display_quiet() {
         files_changed_since_pull: Vec::new(),
     };
 
-    preview.display(UndoVerbosity::Quiet);
+    preview.display(VerbosityLevel::Quiet);
 }
 
 #[test]
@@ -54,7 +54,7 @@ fn test_undo_preview_display_normal() {
         files_changed_since_pull: Vec::new(),
     };
 
-    preview.display(UndoVerbosity::Normal);
+    preview.display(VerbosityLevel::Normal);
 }
 
 #[test]
@@ -75,7 +75,7 @@ fn test_undo_preview_display_verbose() {
         files_changed_since_pull: Vec::new(),
     };
 
-    preview.display(UndoVerbosity::Verbose);
+    preview.display(VerbosityLevel::Verbose);
 }
 
 #[test]
@@ -96,7 +96,7 @@ fn test_undo_preview_many_files_verbose() {
         files_changed_since_pull: Vec::new(),
     };
 
-    preview.display(UndoVerbosity::Verbose);
+    preview.display(VerbosityLevel::Verbose);
 }
 
 #[test]
@@ -113,36 +113,7 @@ fn test_undo_preview_push_with_commit() {
         files_changed_since_pull: Vec::new(),
     };
 
-    preview.display(UndoVerbosity::Verbose);
-}
-
-#[test]
-fn test_verbosity_conversion() {
-    let main_quiet = VerbosityLevel::Quiet;
-    let main_normal = VerbosityLevel::Normal;
-    let main_verbose = VerbosityLevel::Verbose;
-
-    let undo_quiet = match main_quiet {
-        VerbosityLevel::Quiet => UndoVerbosity::Quiet,
-        VerbosityLevel::Normal => UndoVerbosity::Normal,
-        VerbosityLevel::Verbose => UndoVerbosity::Verbose,
-    };
-
-    let undo_normal = match main_normal {
-        VerbosityLevel::Quiet => UndoVerbosity::Quiet,
-        VerbosityLevel::Normal => UndoVerbosity::Normal,
-        VerbosityLevel::Verbose => UndoVerbosity::Verbose,
-    };
-
-    let undo_verbose = match main_verbose {
-        VerbosityLevel::Quiet => UndoVerbosity::Quiet,
-        VerbosityLevel::Normal => UndoVerbosity::Normal,
-        VerbosityLevel::Verbose => UndoVerbosity::Verbose,
-    };
-
-    assert_eq!(undo_quiet, UndoVerbosity::Quiet);
-    assert_eq!(undo_normal, UndoVerbosity::Normal);
-    assert_eq!(undo_verbose, UndoVerbosity::Verbose);
+    preview.display(VerbosityLevel::Verbose);
 }
 
 #[test]
@@ -198,7 +169,7 @@ fn test_snapshot_cleanup_config_default() {
     use claude_code_sync::undo::SnapshotCleanupConfig;
 
     let config = SnapshotCleanupConfig::default();
-    assert_eq!(config.max_count_per_type, 5);
+    assert_eq!(config.max_count, 5);
     assert_eq!(config.max_age_days, 7);
 }
 
@@ -207,11 +178,11 @@ fn test_snapshot_cleanup_config_custom() {
     use claude_code_sync::undo::SnapshotCleanupConfig;
 
     let config = SnapshotCleanupConfig {
-        max_count_per_type: 10,
+        max_count: 10,
         max_age_days: 14,
     };
 
-    assert_eq!(config.max_count_per_type, 10);
+    assert_eq!(config.max_count, 10);
     assert_eq!(config.max_age_days, 14);
 }
 
@@ -262,9 +233,9 @@ fn test_undo_preview_empty_files() {
         files_changed_since_pull: Vec::new(),
     };
 
-    preview.display(UndoVerbosity::Quiet);
-    preview.display(UndoVerbosity::Normal);
-    preview.display(UndoVerbosity::Verbose);
+    preview.display(VerbosityLevel::Quiet);
+    preview.display(VerbosityLevel::Normal);
+    preview.display(VerbosityLevel::Verbose);
 }
 
 #[test]

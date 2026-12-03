@@ -1,24 +1,30 @@
 use anyhow::{Context, Result};
 use colored::Colorize;
-use inquire::Confirm;
 
 use crate::interactive_conflict;
 use crate::sync;
 use crate::undo;
 
-pub fn handle_undo_pull(preview_only: bool, verbosity: crate::VerbosityLevel) -> Result<()> {
-    let undo_verbosity = match verbosity {
-        crate::VerbosityLevel::Quiet => undo::VerbosityLevel::Quiet,
-        crate::VerbosityLevel::Normal => undo::VerbosityLevel::Normal,
-        crate::VerbosityLevel::Verbose => undo::VerbosityLevel::Verbose,
-    };
+fn confirm_undo(question: &str, assume_yes: bool) -> bool {
+    let rerun_hint = format!(
+        "Re-run with {} to undo, or {} to see the changes again",
+        "--yes".bold(),
+        "--preview".bold()
+    );
+    interactive_conflict::ask_confirmation(question, &rerun_hint, assume_yes)
+}
 
+pub fn handle_undo_pull(
+    preview_only: bool,
+    assume_yes: bool,
+    verbosity: crate::VerbosityLevel,
+) -> Result<()> {
     if verbosity != crate::VerbosityLevel::Quiet {
         println!("{}", "Preparing to undo last pull operation...".cyan());
     }
 
     let preview = undo::preview_undo_pull(None).context("Failed to preview undo operation")?;
-    preview.display(undo_verbosity);
+    preview.display(verbosity);
 
     if preview_only {
         if verbosity != crate::VerbosityLevel::Quiet {
@@ -27,18 +33,10 @@ pub fn handle_undo_pull(preview_only: bool, verbosity: crate::VerbosityLevel) ->
         return Ok(());
     }
 
-    let is_interactive = interactive_conflict::is_interactive();
-
-    if is_interactive {
-        let confirm = Confirm::new("Restore files to before the pull?")
-            .with_default(false)
-            .prompt()
-            .context("Failed to get confirmation")?;
-
-        if !confirm {
-            println!("\n{}", "Undo operation cancelled.".yellow());
-            return Ok(());
-        }
+    let undo_is_confirmed = confirm_undo("Restore files to before the pull?", assume_yes);
+    if !undo_is_confirmed {
+        println!("  {}", "Nothing was changed.".yellow());
+        return Ok(());
     }
 
     if verbosity != crate::VerbosityLevel::Quiet {
@@ -57,13 +55,11 @@ pub fn handle_undo_pull(preview_only: bool, verbosity: crate::VerbosityLevel) ->
     Ok(())
 }
 
-pub fn handle_undo_push(preview_only: bool, verbosity: crate::VerbosityLevel) -> Result<()> {
-    let undo_verbosity = match verbosity {
-        crate::VerbosityLevel::Quiet => undo::VerbosityLevel::Quiet,
-        crate::VerbosityLevel::Normal => undo::VerbosityLevel::Normal,
-        crate::VerbosityLevel::Verbose => undo::VerbosityLevel::Verbose,
-    };
-
+pub fn handle_undo_push(
+    preview_only: bool,
+    assume_yes: bool,
+    verbosity: crate::VerbosityLevel,
+) -> Result<()> {
     if verbosity != crate::VerbosityLevel::Quiet {
         println!("{}", "Preparing to undo last push operation...".cyan());
     }
@@ -72,7 +68,7 @@ pub fn handle_undo_push(preview_only: bool, verbosity: crate::VerbosityLevel) ->
         .context("Sync not initialized. Run 'claude-code-sync init' first.")?;
 
     let preview = undo::preview_undo_push(None).context("Failed to preview undo operation")?;
-    preview.display(undo_verbosity);
+    preview.display(verbosity);
 
     if preview_only {
         if verbosity != crate::VerbosityLevel::Quiet {
@@ -81,18 +77,11 @@ pub fn handle_undo_push(preview_only: bool, verbosity: crate::VerbosityLevel) ->
         return Ok(());
     }
 
-    let is_interactive = interactive_conflict::is_interactive();
-
-    if is_interactive {
-        let confirm = Confirm::new("Reset the sync repository to before the push?")
-            .with_default(false)
-            .prompt()
-            .context("Failed to get confirmation")?;
-
-        if !confirm {
-            println!("\n{}", "Undo operation cancelled.".yellow());
-            return Ok(());
-        }
+    let undo_is_confirmed =
+        confirm_undo("Reset the sync repository to before the push?", assume_yes);
+    if !undo_is_confirmed {
+        println!("  {}", "Nothing was changed.".yellow());
+        return Ok(());
     }
 
     if verbosity != crate::VerbosityLevel::Quiet {

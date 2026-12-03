@@ -84,31 +84,25 @@ pub fn undo_pull(history_path: Option<PathBuf>, allowed_base_dir: Option<&Path>)
     ))
 }
 
-pub fn undo_push(repo_path: &Path, history_path: Option<PathBuf>) -> Result<String> {
-    let history = OperationHistory::from_path(history_path.clone())?;
-
+pub(super) fn find_undoable_push(history: &OperationHistory) -> Result<(&OperationRecord, &str)> {
     let last_push = history
         .get_last_operation_by_type(OperationType::Push)
         .ok_or_else(|| anyhow!("No push operation found in history to undo"))?;
 
-    let target_commit = if let Some(ref hash) = last_push.commit_hash {
-        hash.clone()
-    } else if let Some(ref snapshot_path) = last_push.snapshot_path {
-        if !snapshot_path.exists() {
-            return Err(anyhow!(
-                "No commit hash in operation record and snapshot file not found: {}",
-                snapshot_path.display()
-            ));
-        }
-        let snapshot = Snapshot::load_from_disk(snapshot_path)?;
-        snapshot
-            .git_commit_hash
-            .ok_or_else(|| anyhow!("No commit hash found in snapshot"))?
-    } else {
-        return Err(anyhow!(
-            "No commit hash found for last push operation. Cannot undo."
-        ));
-    };
+    let target_commit = last_push.commit_hash.as_deref().ok_or_else(|| {
+        anyhow!(
+            "The last push can't be undone: it has no commit to go back to. Either it was \
+             the first push into an empty sync repository, or claude-code-sync 0.1.x \
+             recorded it, and that version didn't save one."
+        )
+    })?;
+    Ok((last_push, target_commit))
+}
+
+pub fn undo_push(repo_path: &Path, history_path: Option<PathBuf>) -> Result<String> {
+    let history = OperationHistory::from_path(history_path.clone())?;
+    let (last_push, target_commit) = find_undoable_push(&history)?;
+    let target_commit = target_commit.to_string();
 
     let repo = GitRepo::open(repo_path)
         .with_context(|| format!("Failed to open repository at {}", repo_path.display()))?;
@@ -127,18 +121,6 @@ pub fn undo_push(repo_path: &Path, history_path: Option<PathBuf>) -> Result<Stri
     if let Ok(claude_dir) = crate::sync::discovery::claude_home_dir() {
         if let Err(e) = crate::artifacts::tracked::forget(&claude_dir, repo_path) {
             log::warn!("Failed to reset the artifact sync record: {e}");
-        }
-    }
-
-    if let Some(ref snapshot_path) = last_push.snapshot_path {
-        if snapshot_path.exists() {
-            if let Err(e) = fs::remove_file(snapshot_path) {
-                eprintln!(
-                    "Warning: Failed to remove snapshot file {}: {}",
-                    snapshot_path.display(),
-                    e
-                );
-            }
         }
     }
 
@@ -174,12 +156,9 @@ pub fn undo_push(repo_path: &Path, history_path: Option<PathBuf>) -> Result<Stri
 mod tests {
     use super::*;
     use crate::undo::test_support::{
-        create_test_file, metadata_only_snapshot, operation_count, operation_types,
-        setup_test_repo, HistoryBuilder,
+        create_test_file, operation_count, operation_types, setup_test_repo, HistoryBuilder,
     };
     use tempfile::tempdir;
-    use time::Duration;
-    use uuid::Uuid;
 
     #[test]
     fn test_undo_pull_no_history() {
@@ -243,7 +222,6 @@ mod tests {
     fn test_undo_push_success() {
         let (temp_dir, repo) = setup_test_repo();
         let history_path = temp_dir.path().join("history.json");
-        let snapshots_dir = temp_dir.path().join("snapshots");
 
         let initial_hash = repo.current_commit_hash().unwrap();
 
@@ -252,13 +230,8 @@ mod tests {
         repo.stage_all().unwrap();
         repo.commit("Second commit").unwrap();
 
-        let mut snapshot =
-            Snapshot::create(OperationType::Push, vec![&new_file], Some(&initial_hash)).unwrap();
-        snapshot.git_commit_hash = Some(initial_hash.clone());
-        let snapshot_path = snapshot.save_to_disk(Some(&snapshots_dir)).unwrap();
-
         HistoryBuilder::new(&history_path)
-            .push(OperationType::Push, "master", Some(&snapshot_path))
+            .push_with_commit_hash("master", &initial_hash)
             .save();
 
         let result = undo_push(temp_dir.path(), Some(history_path)).unwrap();
@@ -286,18 +259,9 @@ mod tests {
     fn test_undo_push_missing_commit_hash() {
         let temp_dir = tempdir().unwrap();
         let history_path = temp_dir.path().join("history.json");
-        let snapshots_dir = temp_dir.path().join("snapshots");
-
-        let mut snapshot = metadata_only_snapshot(
-            &Uuid::new_v4().to_string(),
-            OperationType::Push,
-            Duration::ZERO,
-        );
-        snapshot.branch = Some("main".to_string());
-        let snapshot_path = snapshot.save_to_disk(Some(&snapshots_dir)).unwrap();
 
         HistoryBuilder::new(&history_path)
-            .push(OperationType::Push, "main", Some(&snapshot_path))
+            .push(OperationType::Push, "main", None)
             .save();
 
         let repo = GitRepo::init(temp_dir.path()).unwrap();
@@ -311,7 +275,7 @@ mod tests {
         assert!(result
             .unwrap_err()
             .to_string()
-            .contains("No commit hash found"));
+            .contains("claude-code-sync 0.1.x recorded it"));
     }
 
     #[test]
@@ -349,7 +313,6 @@ mod tests {
     fn test_undo_push_preserves_other_operations() {
         let (temp_dir, repo) = setup_test_repo();
         let history_path = temp_dir.path().join("history.json");
-        let snapshots_dir = temp_dir.path().join("snapshots");
 
         let initial_hash = repo.current_commit_hash().unwrap();
 
@@ -358,14 +321,9 @@ mod tests {
         repo.stage_all().unwrap();
         repo.commit("Second commit").unwrap();
 
-        let mut snapshot =
-            Snapshot::create(OperationType::Push, vec![&new_file], Some(&initial_hash)).unwrap();
-        snapshot.git_commit_hash = Some(initial_hash.clone());
-        let snapshot_path = snapshot.save_to_disk(Some(&snapshots_dir)).unwrap();
-
         HistoryBuilder::new(&history_path)
             .push(OperationType::Pull, "master", None)
-            .push(OperationType::Push, "master", Some(&snapshot_path))
+            .push_with_commit_hash("master", &initial_hash)
             .save();
 
         assert_eq!(operation_count(&history_path), 2);
@@ -414,18 +372,9 @@ mod tests {
     fn test_failed_undo_push_keeps_the_operation_for_a_retry() {
         let (temp_dir, _repo) = setup_test_repo();
         let history_path = temp_dir.path().join("history.json");
-        let snapshots_dir = temp_dir.path().join("snapshots");
-
-        let mut snapshot = metadata_only_snapshot(
-            &Uuid::new_v4().to_string(),
-            OperationType::Push,
-            Duration::ZERO,
-        );
-        snapshot.git_commit_hash = Some("0123456789abcdef0123456789abcdef01234567".to_string());
-        let snapshot_path = snapshot.save_to_disk(Some(&snapshots_dir)).unwrap();
 
         HistoryBuilder::new(&history_path)
-            .push(OperationType::Push, "master", Some(&snapshot_path))
+            .push_with_commit_hash("master", "0123456789abcdef0123456789abcdef01234567")
             .save();
 
         let result = undo_push(temp_dir.path(), Some(history_path.clone()));
@@ -435,10 +384,6 @@ mod tests {
             operation_count(&history_path),
             1,
             "a failed undo must leave the push in history so it can be retried"
-        );
-        assert!(
-            snapshot_path.exists(),
-            "a failed undo must keep its snapshot"
         );
     }
 }

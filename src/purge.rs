@@ -5,13 +5,13 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::thread::JoinHandle;
 use std::time::SystemTime;
 use time::{Duration, OffsetDateTime};
 
 use crate::git::GitRepo;
-use crate::live_file::SetAside;
+use crate::live_file::{self, SetAside};
 use crate::sync::summary_cache::SummaryCache;
 
 pub const MINIMUM_RETENTION_DAYS: u32 = 30;
@@ -54,6 +54,7 @@ pub struct PurgeTarget {
 
 #[derive(Debug, Default)]
 pub struct PurgePlan {
+    pub claude_projects_dir: PathBuf,
     pub retention_days: u32,
     pub cutoff: Option<OffsetDateTime>,
     pub targets: Vec<PurgeTarget>,
@@ -400,11 +401,18 @@ fn holds(committed: &[u8], local_file: &Path) -> bool {
     let Ok(local) = std::fs::read(local_file) else {
         return false;
     };
-    let is_transcript = local_file.extension().and_then(|e| e.to_str()) == Some("jsonl");
+    holds_content(committed, &local, is_transcript(local_file))
+}
+
+fn is_transcript(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()) == Some("jsonl")
+}
+
+fn holds_content(committed: &[u8], local: &[u8], is_transcript: bool) -> bool {
     if !is_transcript {
         return local == committed;
     }
-    let Some(local_entries) = entry_keys(&local) else {
+    let Some(local_entries) = entry_keys(local) else {
         return false;
     };
     local_entries.is_subset(&readable_entry_keys(committed))
@@ -444,6 +452,7 @@ pub fn plan(
     retention_days: u32,
 ) -> Result<PurgePlan> {
     let mut plan = PurgePlan {
+        claude_projects_dir: claude_projects_dir.to_path_buf(),
         retention_days,
         ..Default::default()
     };
@@ -555,6 +564,7 @@ pub fn apply(plan: &PurgePlan) -> Result<PurgeReport> {
 #[doc(hidden)]
 pub fn apply_with(plan: &PurgePlan, mut before_removing: impl FnMut(&Path)) -> Result<PurgeReport> {
     let mut report = PurgeReport::default();
+    let mut sessions = Vec::new();
 
     for target in &plan.targets {
         let current_files = session_files(&target.transcripts);
@@ -563,81 +573,102 @@ pub fn apply_with(plan: &PurgePlan, mut before_removing: impl FnMut(&Path)) -> R
             continue;
         }
 
-        let (moved, session_set_aside) = set_session_aside(target, &mut before_removing);
-        match session_set_aside {
-            SessionSetAside::Whole => {
-                delete_session(moved, &mut report);
-                report.sessions += 1;
-                remove_empty_session_directories(&target.transcripts);
-            }
-            SessionSetAside::Changed => {
-                put_session_back(moved, &mut report);
-                report.changed.push(target.session_id.clone());
-            }
-            SessionSetAside::Failed(failure) => {
+        let (local_files, repo_files): (Vec<&PlannedFile>, Vec<&PlannedFile>) = target
+            .files
+            .iter()
+            .partition(|file| file.path.starts_with(&plan.claude_projects_dir));
+        let set_aside = set_session_aside(&local_files, &mut before_removing);
+        match set_aside {
+            Ok(moved) => sessions.push(SessionSetAside {
+                target,
+                moved,
+                repo_files,
+            }),
+            Err((moved, failure)) => {
                 put_session_back(moved, &mut report);
                 report.failures.push(failure);
             }
         }
     }
 
+    let is_whole = find_sessions_left_whole(&sessions);
+    for (session, is_whole) in sessions.into_iter().zip(is_whole) {
+        if !is_whole {
+            put_session_back(session.moved, &mut report);
+            report.changed.push(session.target.session_id.clone());
+            continue;
+        }
+        for (file, set_aside) in session.moved {
+            delete(file, &set_aside.moved_to, &mut report);
+        }
+        for file in session.repo_files {
+            before_removing(&file.path);
+            delete(file, &file.path, &mut report);
+        }
+        report.sessions += 1;
+        remove_empty_session_directories(&session.target.transcripts);
+    }
+
     Ok(report)
 }
 
-enum SessionSetAside {
-    Whole,
-    Changed,
-    Failed(String),
+struct SessionSetAside<'a> {
+    target: &'a PurgeTarget,
+    moved: MovedAside<'a>,
+    repo_files: Vec<&'a PlannedFile>,
 }
 
-type MovedFiles<'a> = Vec<(&'a PlannedFile, SetAside)>;
+type MovedAside<'a> = Vec<(&'a PlannedFile, SetAside)>;
 
 fn set_session_aside<'a>(
-    target: &'a PurgeTarget,
+    local_files: &[&'a PlannedFile],
     before_removing: &mut impl FnMut(&Path),
-) -> (MovedFiles<'a>, SessionSetAside) {
+) -> std::result::Result<MovedAside<'a>, (MovedAside<'a>, String)> {
     let mut moved = Vec::new();
-    for file in &target.files {
+    for &file in local_files {
         before_removing(&file.path);
-        let moved_aside = crate::live_file::set_aside(&file.path);
-        let set_aside = match moved_aside {
-            Ok(set_aside) => set_aside,
-            Err(error) => {
-                let failure = format!("{}: {error:#}", file.path.display());
-                return (moved, SessionSetAside::Failed(failure));
-            }
-        };
+        let moved_aside = live_file::set_aside(&file.path);
+        match moved_aside {
+            Ok(set_aside) => moved.push((file, set_aside)),
+            Err(error) => return Err((moved, format!("{error:#}"))),
+        }
+    }
+    Ok(moved)
+}
+
+fn find_sessions_left_whole(sessions: &[SessionSetAside]) -> Vec<bool> {
+    let all_moved: Vec<&(&PlannedFile, SetAside)> =
+        sessions.iter().flat_map(|session| &session.moved).collect();
+    let set_asides: Vec<&SetAside> = all_moved.iter().map(|(_, set_aside)| set_aside).collect();
+    let unchanged = live_file::find_unchanged_and_left_alone(&set_asides, |index, set_aside| {
         let moved_version = PlannedFile::stat(set_aside.moved_to.clone());
-        let is_unchanged = file.is_same_version_as(&moved_version);
-        moved.push((file, set_aside));
-        if !is_unchanged {
-            return (moved, SessionSetAside::Changed);
-        }
-    }
+        all_moved[index].0.is_same_version_as(&moved_version)
+    });
 
-    let was_written_again = target
-        .files
+    let mut unchanged = unchanged.into_iter();
+    sessions
         .iter()
-        .any(|file| file.path.symlink_metadata().is_ok());
-    if was_written_again {
-        return (moved, SessionSetAside::Changed);
-    }
-    (moved, SessionSetAside::Whole)
+        .map(|session| {
+            let session_unchanged: Vec<bool> =
+                unchanged.by_ref().take(session.moved.len()).collect();
+            session_unchanged.iter().all(|is_unchanged| *is_unchanged)
+        })
+        .collect()
 }
 
-fn delete_session(moved: MovedFiles, report: &mut PurgeReport) {
-    for (file, set_aside) in moved {
-        match set_aside.delete() {
-            Ok(()) => {
-                report.files += 1;
-                report.bytes += file.bytes;
-            }
-            Err(error) => report.failures.push(format!("{error:#}")),
+fn delete(file: &PlannedFile, path: &Path, report: &mut PurgeReport) {
+    match std::fs::remove_file(path) {
+        Ok(()) => {
+            report.files += 1;
+            report.bytes += file.bytes;
         }
+        Err(error) => report
+            .failures
+            .push(format!("Failed to delete {}: {error}", path.display())),
     }
 }
 
-fn put_session_back(moved: MovedFiles, report: &mut PurgeReport) {
+fn put_session_back(moved: MovedAside, report: &mut PurgeReport) {
     for (_, set_aside) in moved {
         let put_back = set_aside.put_back();
         if let Err(error) = put_back {
@@ -820,7 +851,7 @@ fn spawn_git(
     input: Vec<u8>,
     stderr: Stdio,
 ) -> Result<(Child, JoinHandle<std::io::Result<()>>)> {
-    let mut child = Command::new("git")
+    let mut child = crate::git::build_git_command()
         .args(arguments)
         .current_dir(directory)
         .env("GIT_NO_LAZY_FETCH", "1")

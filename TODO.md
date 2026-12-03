@@ -2,7 +2,23 @@
 
 ## Bugs
 
-- [ ] An edit that rewrites a whole file (`MEMORY.md`, `settings.json`, a skill) between pull's or undo's last re-read and its rename is lost. Claude Code takes no lock on these files (`replace_unless_changed` in `src/live_file.rs`, `write_atomic` in `src/artifacts/engine.rs`).
-- [ ] A session that opened a transcript before `undo pull` renamed over it, and writes more than 10 ms later, loses that line (`replace_unless_changed` in `src/live_file.rs`). On Windows nothing is checked after the rename.
-- [ ] Choosing `remote` for a transcript in the conflict menu replaces the local file without a re-check, so a line written after the snapshot is lost (`apply_resolutions` in `src/interactive_conflict.rs`).
-- [ ] Two `claude-code-sync` runs on one machine at the same time aren't locked against each other.
+Data loss:
+
+- [ ] `Snapshot::save_to_disk` writes the snapshot in place with `fs::write`, so a run killed mid-write leaves a torn snapshot and `undo pull` can't load it (`src/undo/snapshot.rs`).
+
+Wrong behavior:
+
+- [ ] `history clear` and `remote remove` never ask. `cleanup-snapshots --interactive` deletes without asking outside a terminal (`src/handlers/history.rs`, `src/sync/remote.rs`, `src/handlers/cleanup.rs`).
+- [ ] A conflict resolved in the menu or saved as a keep-both copy still shows as "Pending" in `report`. The outcome is recorded on a clone, and the report is built from the detector's conflicts (`src/sync/pull.rs`).
+- [ ] An empty `CLAUDE_CODE_SYNC_NO_UPDATE=` still skips the update check; the path variables treat an empty value as unset (`update_before_sync` in `src/self_update.rs`).
+- [ ] `status` and `remote show` print an empty branch name on a detached `HEAD` (`current_branch` in `src/sync/status.rs`, `src/sync/remote.rs`).
+
+Project:
+
+- [ ] CI on `origin/master` (v0.5.7) fails in `a_push_compacts_a_partial_clone_that_older_pulls_filled_with_copies` on Ubuntu and Windows (`src/git/mod.rs`).
+
+## Cleanup
+
+- [ ] Remove `compact_duplicated_objects` with its call in push and its test once every machine has pushed once on v0.5.7 or newer. It lists every object of a partial clone on every push (`src/git/mod.rs`).
+- [ ] Remove multi-repo support: the `repos` map and `active_repo` in `state.json`, the repo selector in `config`, and per-repo `remote` handling. The tool needs one repo and one branch; removing it is a redesign (`src/sync/state.rs`, `src/handlers/config/repo_select.rs`, `src/sync/remote.rs`).
+- [ ] `Snapshot.git_commit_hash` and the `commit_hash` parameter of `Snapshot::create` are never read in production; push undo uses the history record's `commit_hash` (`src/undo/snapshot.rs`).

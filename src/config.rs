@@ -5,16 +5,17 @@ pub struct ConfigManager;
 
 impl ConfigManager {
     pub fn config_dir() -> Result<PathBuf> {
-        if let Ok(override_dir) = std::env::var("CLAUDE_CODE_SYNC_CONFIG_DIR") {
-            if !override_dir.is_empty() {
-                return Ok(PathBuf::from(override_dir).join("claude-code-sync"));
-            }
+        if let Some(override_dir) = read_path_env("CLAUDE_CODE_SYNC_CONFIG_DIR")? {
+            return Ok(override_dir.join("claude-code-sync"));
         }
 
         #[cfg(target_os = "linux")]
         {
-            if let Ok(xdg_config) = std::env::var("XDG_CONFIG_HOME") {
-                Ok(PathBuf::from(xdg_config).join("claude-code-sync"))
+            let xdg_config = std::env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute());
+            if let Some(xdg_config) = xdg_config {
+                Ok(xdg_config.join("claude-code-sync"))
             } else {
                 let home = dirs::home_dir().context("Failed to get home directory")?;
                 Ok(home.join(".config").join("claude-code-sync"))
@@ -76,6 +77,10 @@ impl ConfigManager {
         Ok(Self::config_dir()?.join("claude-code-sync.log"))
     }
 
+    pub fn run_lock_path() -> Result<PathBuf> {
+        Ok(Self::config_dir()?.join("claude-code-sync.lock"))
+    }
+
     pub fn ensure_config_dir() -> Result<PathBuf> {
         let config_dir = Self::config_dir()?;
         std::fs::create_dir_all(&config_dir).with_context(|| {
@@ -86,6 +91,15 @@ impl ConfigManager {
         })?;
         Ok(config_dir)
     }
+}
+
+pub(crate) fn read_path_env(name: &str) -> Result<Option<PathBuf>> {
+    let Some(value) = std::env::var_os(name).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let resolved = std::path::absolute(&value)
+        .with_context(|| format!("Failed to resolve {name}={}", value.to_string_lossy()))?;
+    Ok(Some(resolved))
 }
 
 #[cfg(test)]
