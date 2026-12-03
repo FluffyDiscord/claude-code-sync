@@ -1,12 +1,16 @@
 use anyhow::{Context, Result};
 use colored::Colorize;
-use std::path::PathBuf;
+use std::path::Path;
 
 use crate::filter::FilterConfig;
 use crate::onboarding::{InitConfig, INIT_CONFIG_FILE_NAME};
 use crate::sync::{MultiRepoState, SyncState};
 
 pub fn handle_config_export() -> Result<()> {
+    export_config_into(Path::new(""))
+}
+
+fn export_config_into(directory: &Path) -> Result<()> {
     let filter = FilterConfig::load().context("Failed to load filter configuration")?;
 
     let repo_path = match SyncState::load() {
@@ -85,7 +89,7 @@ pub fn handle_config_export() -> Result<()> {
     let content =
         toml::to_string_pretty(&init_config).context("Failed to serialize init config")?;
 
-    let output_path = PathBuf::from(INIT_CONFIG_FILE_NAME);
+    let output_path = directory.join(INIT_CONFIG_FILE_NAME);
     std::fs::write(&output_path, content)
         .with_context(|| format!("Failed to write {}", output_path.display()))?;
 
@@ -104,28 +108,29 @@ mod tests {
     use crate::sync::RepoConfig;
     use serial_test::serial;
     use std::collections::HashMap;
+    use std::path::PathBuf;
     use tempfile::TempDir;
 
     struct ExportEnv {
         config_dir: TempDir,
         work_dir: TempDir,
-        original_dir: PathBuf,
     }
 
     impl ExportEnv {
         fn new() -> Self {
             let config_dir = TempDir::new().unwrap();
             let work_dir = TempDir::new().unwrap();
-            let original_dir = std::env::current_dir().unwrap();
 
             std::env::set_var("CLAUDE_CODE_SYNC_CONFIG_DIR", config_dir.path());
-            std::env::set_current_dir(work_dir.path()).unwrap();
 
             Self {
                 config_dir,
                 work_dir,
-                original_dir,
             }
+        }
+
+        fn export(&self) -> Result<()> {
+            export_config_into(self.work_dir.path())
         }
 
         fn with_multi_repo_state(self, repo_path: &str, remote_url: Option<&str>) -> Self {
@@ -187,7 +192,6 @@ mod tests {
     impl Drop for ExportEnv {
         fn drop(&mut self) {
             std::env::remove_var("CLAUDE_CODE_SYNC_CONFIG_DIR");
-            let _ = std::env::set_current_dir(&self.original_dir);
         }
     }
 
@@ -211,7 +215,7 @@ mod tests {
                 ..filter_with("my-projects", Some(30))
             });
 
-        handle_config_export().expect("export should succeed");
+        env.export().expect("export should succeed");
 
         let exported = env.exported();
         assert_eq!(exported.repo_path, "/tmp/test-repo");
@@ -237,7 +241,7 @@ mod tests {
             .with_multi_repo_state("/tmp/local-repo", None)
             .with_filter_config(&FilterConfig::default());
 
-        handle_config_export().unwrap();
+        env.export().unwrap();
 
         let exported = env.exported();
         assert_eq!(exported.repo_path, "/tmp/local-repo");
@@ -250,7 +254,8 @@ mod tests {
     fn test_export_falls_back_when_no_state() {
         let env = ExportEnv::new().with_filter_config(&FilterConfig::default());
 
-        handle_config_export().expect("export should still succeed with fallback");
+        env.export()
+            .expect("export should still succeed with fallback");
 
         let exported = env.exported();
         assert_eq!(exported.repo_path, "~/claude-code-sync-repo");
@@ -263,7 +268,7 @@ mod tests {
     fn test_export_defaults_from_empty_filter() {
         let env = ExportEnv::new().with_multi_repo_state("/tmp/test-repo", None);
 
-        handle_config_export().unwrap();
+        env.export().unwrap();
 
         let exported = env.exported();
         assert!(!exported.exclude_attachments);
@@ -283,7 +288,7 @@ mod tests {
             )
             .with_filter_config(&filter_with("conversations", Some(90)));
 
-        handle_config_export().unwrap();
+        env.export().unwrap();
 
         let parsed: InitConfig = toml::from_str(&env.exported_raw()).unwrap();
 
@@ -307,7 +312,7 @@ mod tests {
             .with_multi_repo_state("/tmp/repo", None)
             .with_filter_config(&FilterConfig::default());
 
-        handle_config_export().unwrap();
+        env.export().unwrap();
 
         let table: toml::Table = toml::from_str(&env.exported_raw()).unwrap();
         assert!(table.contains_key("repo_path"));
