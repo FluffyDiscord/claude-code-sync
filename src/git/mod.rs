@@ -387,7 +387,51 @@ impl GitRepo {
     }
 
     pub fn add_remote(&self, name: &str, url: &str) -> Result<()> {
-        self.run_git_ok(&["remote", "add", name, url])
+        self.run_git_ok(&["remote", "add", name, url])?;
+        self.follow_remote_default_branch(name);
+        Ok(())
+    }
+
+    fn follow_remote_default_branch(&self, remote: &str) {
+        let has_commits = self.git_succeeds(&["rev-parse", "--verify", "--quiet", "HEAD"]);
+        if has_commits {
+            return;
+        }
+        let followed = self.adopt_remote_default_branch(remote);
+        if let Err(error) = followed {
+            log::warn!(
+                "Kept the local branch name; failed to read the default branch of \
+                 remote '{remote}': {error:#}"
+            );
+        }
+    }
+
+    fn adopt_remote_default_branch(&self, remote: &str) -> Result<()> {
+        let listing = Command::new("git")
+            .args(["ls-remote", "--symref", remote, "HEAD"])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .current_dir(&self.workdir)
+            .output()
+            .context("Failed to run 'git ls-remote'")?;
+        if !listing.status.success() {
+            return Err(anyhow!(
+                "{}",
+                String::from_utf8_lossy(&listing.stderr).trim()
+            ));
+        }
+        let advertised = String::from_utf8_lossy(&listing.stdout);
+        let remote_branch = advertised.lines().find_map(|line| {
+            line.strip_prefix("ref: refs/heads/")
+                .and_then(|rest| rest.strip_suffix("\tHEAD"))
+        });
+        let Some(remote_branch) = remote_branch else {
+            return Ok(());
+        };
+        self.run_git_ok(&[
+            "symbolic-ref",
+            "HEAD",
+            &format!("refs/heads/{remote_branch}"),
+        ])
     }
 
     pub fn has_remote(&self, name: &str) -> bool {
@@ -399,7 +443,9 @@ impl GitRepo {
     }
 
     pub fn set_remote_url(&self, name: &str, url: &str) -> Result<()> {
-        self.run_git_ok(&["remote", "set-url", name, url])
+        self.run_git_ok(&["remote", "set-url", name, url])?;
+        self.follow_remote_default_branch(name);
+        Ok(())
     }
 
     pub fn remove_remote(&self, name: &str) -> Result<()> {
@@ -985,6 +1031,38 @@ mod tests {
     }
 
     #[test]
+    fn a_new_repository_takes_the_branch_name_of_the_remote_it_syncs_with() {
+        let root = TempDir::new().unwrap();
+        let remote_branch = "sync-trunk";
+        git_in(
+            root.path(),
+            &["init", "--bare", "--quiet", "-b", remote_branch, "origin"],
+        );
+        let seed = root.path().join("seed");
+        git_in(root.path(), &["clone", "--quiet", "origin", "seed"]);
+        git_in(&seed, &["config", "user.name", "Seed"]);
+        git_in(&seed, &["config", "user.email", "seed@local"]);
+        commit_file(
+            &GitRepo::open(&seed).unwrap(),
+            &seed,
+            "from-remote.txt",
+            "x\n",
+        );
+        git_in(&seed, &["push", "--quiet", "origin", remote_branch]);
+
+        let fresh = root.path().join("fresh");
+        let machine = GitRepo::init(&fresh).unwrap();
+        machine
+            .add_remote("origin", root.path().join("origin").to_str().unwrap())
+            .unwrap();
+        let branch = machine.current_branch().unwrap();
+        machine.pull("origin", &branch, &stop_at_conflicts).unwrap();
+
+        assert_eq!(branch, remote_branch);
+        assert!(fresh.join("from-remote.txt").is_file());
+    }
+
+    #[test]
     fn a_pull_from_a_remote_nobody_pushed_to_yet_is_a_no_op() {
         let root = TempDir::new().unwrap();
         git_in(root.path(), &["init", "--bare", "--quiet", "origin"]);
@@ -1176,6 +1254,20 @@ mod tests {
         );
     }
 
+    fn store_snapshot_copy_like_older_pulls(dir: &Path) {
+        git_in(
+            dir,
+            &[
+                "pack-objects",
+                "--revs",
+                "--all",
+                "--missing=allow-promisor",
+                "-q",
+                ".git/objects/pack/pack",
+            ],
+        );
+    }
+
     #[test]
     fn a_push_compacts_a_partial_clone_that_older_pulls_filled_with_copies() {
         let (_root, first, first_dir, second, second_dir, branch) = partial_clone_machines();
@@ -1187,6 +1279,7 @@ mod tests {
                 &branch,
                 &|| git_in(&first_dir, &["push", "--quiet", "origin", &branch]),
             );
+            store_snapshot_copy_like_older_pulls(&first_dir);
         }
         let duplicated_before = count_duplicated_objects(&first_dir);
         assert!(
@@ -1229,7 +1322,8 @@ mod tests {
 
         assert!(!repo.has_remote("origin"));
 
-        repo.add_remote("origin", "https://github.com/test/repo.git")
+        let missing_remote = temp.path().join("missing-remote.git");
+        repo.add_remote("origin", missing_remote.to_str().unwrap())
             .unwrap();
         assert!(repo.has_remote("origin"));
         assert!(!repo.has_remote("upstream"));
