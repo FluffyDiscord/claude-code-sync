@@ -391,7 +391,7 @@ fn test_pull_restores_artifacts_to_fresh_machine() {
 }
 
 #[test]
-fn test_pull_remote_wins_when_bytes_differ() {
+fn test_pull_keeps_a_differing_local_file_it_has_no_base_for() {
     let machine_a = TempDir::new().unwrap();
     let machine_b = TempDir::new().unwrap();
     let repo = TempDir::new().unwrap();
@@ -406,18 +406,21 @@ fn test_pull_remote_wins_when_bytes_differ() {
     .unwrap();
 
     let plan = plan_pull(machine_b.path(), repo.path(), &filter).unwrap();
-    let overwrite_targets: Vec<_> = plan
-        .overwrites
-        .iter()
-        .map(|w| w.local_path.clone())
-        .collect();
-    assert!(overwrite_targets.contains(&machine_b.path().join("settings.json")));
+    let settings = machine_b.path().join("settings.json");
+    let targets = |writes: &[claude_code_sync::artifacts::engine::PlannedWrite]| {
+        writes
+            .iter()
+            .map(|w| w.local_path.clone())
+            .collect::<Vec<_>>()
+    };
+    assert!(targets(&plan.changed_on_both_sides).contains(&settings));
+    assert!(!targets(&plan.overwrites).contains(&settings));
 
     apply_pull(&plan, false).unwrap();
     assert_eq!(
-        fs::read(machine_b.path().join("settings.json")).unwrap(),
-        b"{\"model\":\"opus\"}",
-        "remote bytes win"
+        fs::read(&settings).unwrap(),
+        b"{\"model\":\"local\"}",
+        "without a base and nobody to ask, the local file is kept"
     );
 }
 
@@ -524,15 +527,21 @@ fn test_pull_plan_snapshot_paths_enable_exact_undo() {
     let machine_a = TempDir::new().unwrap();
     let machine_b = TempDir::new().unwrap();
     let repo = TempDir::new().unwrap();
-    seed_claude_dir(machine_a.path());
     let filter = all_on_filter();
-    push_artifacts(machine_a.path(), repo.path(), &filter).unwrap();
-
     fs::write(
         machine_b.path().join("settings.json"),
         b"{\"model\":\"mine\"}",
     )
     .unwrap();
+    push_artifacts(machine_b.path(), repo.path(), &filter).unwrap();
+    claude_code_sync::artifacts::engine::record_synced_hashes(
+        machine_b.path(),
+        repo.path(),
+        &filter,
+    )
+    .unwrap();
+    seed_claude_dir(machine_a.path());
+    push_artifacts(machine_a.path(), repo.path(), &filter).unwrap();
 
     let plan = plan_pull(machine_b.path(), repo.path(), &filter).unwrap();
 

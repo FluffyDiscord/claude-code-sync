@@ -7,13 +7,14 @@ use crate::filter::FilterConfig;
 
 use super::denylist::{is_denied, is_unsafe_rel_path};
 use super::memory_index::{
-    drop_entries_without_file, is_memory_index, merge_memory_index, MEMORY_INDEX_FILE,
+    count_new_entries, drop_entries_without_file, is_memory_index, merge_memory_index_3way,
+    MEMORY_INDEX_FILE,
 };
 use super::registry::{
     CategoryDescriptor, CategoryId, DestRoot, MergeStrategy, SourceSpec, ARTIFACTS_SUBDIR, REGISTRY,
 };
 use super::tokens::PathTokens;
-use super::tracked::{self, SyncedHashes, TrackedPaths};
+use super::tracked::{self, SyncedHashes, SyncedIndexes, TrackedPaths};
 use super::union_jsonl::merge_history_lines;
 use crate::later_timestamps::keep_later_timestamps;
 
@@ -28,6 +29,64 @@ fn active_categories(
     filter: &FilterConfig,
 ) -> impl Iterator<Item = &'static CategoryDescriptor> + '_ {
     REGISTRY.iter().filter(|d| is_category_enabled(d, filter))
+}
+
+fn owning_category(
+    key: &str,
+    repo_root: &Path,
+    filter: &FilterConfig,
+) -> Option<&'static CategoryDescriptor> {
+    REGISTRY
+        .iter()
+        .filter_map(|desc| {
+            let category_root = category_repo_root(desc, repo_root, filter);
+            let prefix = repo_relative(repo_root, &category_root)?;
+            let owns_key = Path::new(key).starts_with(&prefix);
+            owns_key.then_some((prefix.len(), desc))
+        })
+        .max_by_key(|(prefix_length, _)| *prefix_length)
+        .map(|(_, desc)| desc)
+}
+
+fn belongs_to_inactive_category(key: &str, repo_root: &Path, filter: &FilterConfig) -> bool {
+    owning_category(key, repo_root, filter).is_some_and(|desc| !is_category_enabled(desc, filter))
+}
+
+fn kept_for_inactive_categories(
+    entries: &std::collections::BTreeMap<String, String>,
+    repo_root: &Path,
+    filter: &FilterConfig,
+) -> std::collections::BTreeMap<String, String> {
+    entries
+        .iter()
+        .filter(|(key, _)| belongs_to_inactive_category(key, repo_root, filter))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
+fn tracked_for_inactive_categories(
+    tracked: &TrackedPaths,
+    repo_root: &Path,
+    filter: &FilterConfig,
+) -> Vec<String> {
+    tracked
+        .iter()
+        .filter(|key| belongs_to_inactive_category(key, repo_root, filter))
+        .cloned()
+        .collect()
+}
+
+fn is_union_index(desc: &CategoryDescriptor, rel: &Path) -> bool {
+    desc.merge == MergeStrategy::UnionMemoryIndex && is_memory_index(rel)
+}
+
+fn index_base<'a>(
+    indexes: &'a SyncedIndexes,
+    repo_root: &Path,
+    repo_path: &Path,
+) -> Option<&'a [u8]> {
+    let key = repo_relative(repo_root, repo_path)?;
+    indexes.get(&key).map(String::as_bytes)
 }
 
 fn category_repo_root(
@@ -346,6 +405,7 @@ fn compare_or_push_artifacts(
     let tokens = PathTokens::for_claude_dir(claude_dir);
     let tracked_before = load_tracked(claude_dir, repo_root, filter);
     let mut tracked_now = TrackedPaths::new();
+    let synced_indexes = tracked::load_synced_indexes(claude_dir, repo_root);
 
     for desc in active_categories(filter) {
         let mut counts = CategoryCounts::new(desc.id);
@@ -434,12 +494,12 @@ fn compare_or_push_artifacts(
                         read_bytes
                     };
                     let existed = dest.is_file();
-                    let unions_index =
-                        desc.merge == MergeStrategy::UnionMemoryIndex && is_memory_index(&file.rel);
+                    let unions_index = is_union_index(desc, &file.rel);
                     if existed && unions_index {
-                        let (merged, new_entries) =
-                            merge_memory_index(&fs::read(&dest)?, &src_bytes);
-                        counts.merged_entries += new_entries;
+                        let repo_bytes = fs::read(&dest)?;
+                        let base = index_base(&synced_indexes, repo_root, &dest);
+                        let (merged, _) = merge_memory_index_3way(base, &src_bytes, &repo_bytes);
+                        counts.merged_entries += count_new_entries(&repo_bytes, &merged);
                         src_bytes = merged;
                     }
                     if unions_index {
@@ -477,6 +537,11 @@ fn compare_or_push_artifacts(
 
     let tracks_deletions = active_categories(filter).any(|desc| desc.mirrors_deletions());
     if writes && tracks_deletions {
+        tracked_now.extend(tracked_for_inactive_categories(
+            &tracked_before,
+            repo_root,
+            filter,
+        ));
         tracked::save(claude_dir, repo_root, tracked_now)?;
     }
     Ok(report)
@@ -639,6 +704,7 @@ pub struct PullPlan {
     pub prefer_merge_tool: bool,
     pub tracked_after: TrackedPaths,
     pub tracks_deletions: bool,
+    pub synced_indexes: SyncedIndexes,
 }
 
 #[derive(Debug, Clone)]
@@ -825,14 +891,15 @@ pub fn record_synced_hashes(
 ) -> Result<()> {
     let tokens = PathTokens::for_claude_dir(claude_dir);
     let previous = tracked::load_synced_hashes(claude_dir, repo_root);
-    let mut agreed = SyncedHashes::new();
+    let previous_indexes = tracked::load_synced_indexes(claude_dir, repo_root);
+    let mut agreed: SyncedHashes = kept_for_inactive_categories(&previous, repo_root, filter);
+    let mut agreed_indexes: SyncedIndexes =
+        kept_for_inactive_categories(&previous_indexes, repo_root, filter);
     let mut refused = 0;
 
     for desc in active_categories(filter) {
         for (repo_path, rel) in collect_repo_files(desc, repo_root, filter, &mut refused, false) {
-            let union_merged = desc.merge == MergeStrategy::UnionJsonl
-                || (desc.merge == MergeStrategy::UnionMemoryIndex && is_memory_index(&rel));
-            if union_merged {
+            if desc.merge == MergeStrategy::UnionJsonl {
                 continue;
             }
             let Some(key) = repo_relative(repo_root, &repo_path) else {
@@ -841,7 +908,17 @@ pub fn record_synced_hashes(
             let Ok(local_path) = local_destination(desc, claude_dir, &rel, filter) else {
                 continue;
             };
-            let agreed_hash = read_agreed_hash(desc, &tokens, &local_path, &repo_path)?;
+            let agreed_bytes = read_agreed_bytes(desc, &tokens, &local_path, &repo_path)?;
+            if is_union_index(desc, &rel) {
+                let agreed_text = agreed_bytes
+                    .clone()
+                    .and_then(|bytes| String::from_utf8(bytes).ok());
+                let last_agreed_text = previous_indexes.get(&key).cloned();
+                if let Some(text) = agreed_text.or(last_agreed_text) {
+                    agreed_indexes.insert(key.clone(), text);
+                }
+            }
+            let agreed_hash = agreed_bytes.map(|bytes| tracked::hash_content(&bytes));
             let last_agreed_hash = previous.get(&key).cloned();
             if let Some(hash) = agreed_hash.or(last_agreed_hash) {
                 agreed.insert(key, hash);
@@ -849,15 +926,15 @@ pub fn record_synced_hashes(
         }
     }
 
-    tracked::save_synced_hashes(claude_dir, repo_root, agreed)
+    tracked::save_synced_state(claude_dir, repo_root, agreed, agreed_indexes)
 }
 
-fn read_agreed_hash(
+fn read_agreed_bytes(
     desc: &CategoryDescriptor,
     tokens: &PathTokens,
     local_path: &Path,
     repo_path: &Path,
-) -> Result<Option<String>> {
+) -> Result<Option<Vec<u8>>> {
     let Ok(local_metadata) = fs::metadata(local_path) else {
         return Ok(None);
     };
@@ -870,7 +947,7 @@ fn read_agreed_hash(
     let local_bytes = local_machine_bytes(desc, tokens, local_path)?;
     let machine_repo_bytes = machine_bytes(desc, tokens, repo_path)?;
     let both_hold_it = local_bytes == machine_repo_bytes;
-    Ok(both_hold_it.then(|| tracked::hash_content(&local_bytes)))
+    Ok(both_hold_it.then_some(local_bytes))
 }
 
 pub(crate) fn descriptor(id: CategoryId) -> &'static CategoryDescriptor {
@@ -888,6 +965,7 @@ pub fn plan_pull(claude_dir: &Path, repo_root: &Path, filter: &FilterConfig) -> 
         merge_tool: filter.merge_tool.clone(),
         prefer_merge_tool: filter.prefer_merge_tool,
         tracks_deletions: active_categories(filter).any(|desc| desc.mirrors_deletions()),
+        synced_indexes: tracked::load_synced_indexes(claude_dir, repo_root),
         ..Default::default()
     };
     let tracked_before = load_tracked(claude_dir, repo_root, filter);
@@ -934,7 +1012,6 @@ pub fn plan_pull(claude_dir: &Path, repo_root: &Path, filter: &FilterConfig) -> 
 
             let synced_key = repo_relative(repo_root, &repo_path).unwrap_or_default();
             let last_synced_hash = synced_hashes.get(&synced_key);
-            let synced_here_before = tracked_before.contains(&synced_key);
             let may_be_deleted_here = mirrors_this_deletion
                 && last_synced_hash.is_some()
                 && !local_path.is_file()
@@ -971,7 +1048,8 @@ pub fn plan_pull(claude_dir: &Path, repo_root: &Path, filter: &FilterConfig) -> 
                     }
                     let local_bytes = fs::read(&local_path)?;
                     let repo_bytes = machine_bytes(desc, &plan.tokens, &repo_path)?;
-                    let (merged, _) = merge_memory_index(&local_bytes, &repo_bytes);
+                    let base = index_base(&plan.synced_indexes, repo_root, &repo_path);
+                    let (merged, _) = merge_memory_index_3way(base, &local_bytes, &repo_bytes);
                     if merged != local_bytes {
                         plan.unions.push(write);
                     } else {
@@ -990,8 +1068,7 @@ pub fn plan_pull(claude_dir: &Path, repo_root: &Path, filter: &FilterConfig) -> 
                         let local_hash = tracked::hash_content(&local_bytes);
                         let (repo_changed, local_changed) = match last_synced_hash {
                             Some(base_hash) => (repo_hash != *base_hash, local_hash != *base_hash),
-                            None if synced_here_before => (true, true),
-                            None => (true, false),
+                            None => (true, true),
                         };
                         if !repo_changed {
                             plan.kept_local.push(write);
@@ -1068,7 +1145,7 @@ pub fn plan_pull(claude_dir: &Path, repo_root: &Path, filter: &FilterConfig) -> 
                     let local_hash = tracked::hash_content(&local_bytes);
                     local_hash != *base_hash
                 }
-                None => false,
+                None => is_union_index(desc, &rel),
             };
             if edited_here_since_sync {
                 log::warn!(
@@ -1087,6 +1164,11 @@ pub fn plan_pull(claude_dir: &Path, repo_root: &Path, filter: &FilterConfig) -> 
         plan.tracked_after.extend(present);
     }
 
+    plan.tracked_after.extend(tracked_for_inactive_categories(
+        &tracked_before,
+        repo_root,
+        filter,
+    ));
     Ok(plan)
 }
 
@@ -1196,7 +1278,10 @@ pub fn apply_pull(plan: &PullPlan, interactive: bool) -> Result<ArtifactReport> 
         let repo_bytes = machine_bytes(desc, &plan.tokens, &write.repo_path)?;
         let local_bytes = fs::read(&write.local_path).unwrap_or_default();
         let (merged, new_entries) = match desc.merge {
-            MergeStrategy::UnionMemoryIndex => merge_memory_index(&local_bytes, &repo_bytes),
+            MergeStrategy::UnionMemoryIndex => {
+                let base = index_base(&plan.synced_indexes, &plan.repo_root, &write.repo_path);
+                merge_memory_index_3way(base, &local_bytes, &repo_bytes)
+            }
             _ => {
                 let (text, lines) = merge_history_lines(
                     &String::from_utf8_lossy(&local_bytes),

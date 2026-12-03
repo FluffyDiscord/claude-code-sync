@@ -16,9 +16,13 @@ fn all_on_filter() -> FilterConfig {
     }
 }
 
+fn push_with(claude: &Path, repo: &Path, filter: &FilterConfig) {
+    push_artifacts(claude, repo, filter).unwrap();
+    record_synced_hashes(claude, repo, filter).unwrap();
+}
+
 fn push(claude: &Path, repo: &Path) {
-    push_artifacts(claude, repo, &all_on_filter()).unwrap();
-    record_synced_hashes(claude, repo, &all_on_filter()).unwrap();
+    push_with(claude, repo, &all_on_filter());
 }
 
 fn pull(claude: &Path, repo: &Path) {
@@ -203,4 +207,178 @@ fn a_file_the_remote_deleted_survives_here_when_edited_here_since() {
     pull(b.path(), repo.path());
 
     assert_eq!(read(&b.path().join("skills/s/SKILL.md")), "edited on B\n");
+}
+
+const INDEX_SEED: &str = "- [A](a.md) a\n";
+
+fn two_machines_with_an_index() -> (TempDir, TempDir, TempDir) {
+    two_machines_in_sync(&[
+        (&format!("{MEMORY_DIR}/MEMORY.md"), INDEX_SEED),
+        (&format!("{MEMORY_DIR}/a.md"), "a\n"),
+    ])
+}
+
+#[test]
+fn a_pull_keeps_a_local_index_edit_and_adds_the_remote_entry() {
+    let (repo, a, b) = two_machines_with_an_index();
+    write(
+        &b.path().join(MEMORY_DIR).join("MEMORY.md"),
+        "- [A](a.md) a edited on B\n",
+    );
+    write(&a.path().join(MEMORY_DIR).join("r.md"), "r\n");
+    write(
+        &a.path().join(MEMORY_DIR).join("MEMORY.md"),
+        "- [A](a.md) a\n- [R](r.md) r\n",
+    );
+    push(a.path(), repo.path());
+
+    pull(b.path(), repo.path());
+
+    assert_eq!(
+        read(&b.path().join(MEMORY_DIR).join("MEMORY.md")),
+        "- [A](a.md) a edited on B\n- [R](r.md) r\n"
+    );
+}
+
+#[test]
+fn a_push_keeps_an_index_edit_another_machine_pushed() {
+    let (repo, a, b) = two_machines_with_an_index();
+    write(
+        &a.path().join(MEMORY_DIR).join("MEMORY.md"),
+        "- [A](a.md) a edited on A\n",
+    );
+    push(a.path(), repo.path());
+    write(&b.path().join(MEMORY_DIR).join("n.md"), "n\n");
+    write(
+        &b.path().join(MEMORY_DIR).join("MEMORY.md"),
+        "- [A](a.md) a\n- [N](n.md) n\n",
+    );
+
+    push(b.path(), repo.path());
+
+    assert_eq!(
+        read(&repo.path().join(MEMORY_DIR).join("MEMORY.md")),
+        "- [A](a.md) a edited on A\n- [N](n.md) n\n"
+    );
+}
+
+#[test]
+fn an_index_heading_change_reaches_the_repo_and_the_other_machine() {
+    let (repo, a, b) = two_machines_with_an_index();
+    let renamed = format!("# New heading\n\n{INDEX_SEED}");
+    write(&a.path().join(MEMORY_DIR).join("MEMORY.md"), &renamed);
+
+    push(a.path(), repo.path());
+    pull(b.path(), repo.path());
+
+    assert_eq!(
+        read(&repo.path().join(MEMORY_DIR).join("MEMORY.md")),
+        renamed
+    );
+    assert_eq!(read(&b.path().join(MEMORY_DIR).join("MEMORY.md")), renamed);
+}
+
+#[test]
+fn an_index_deleted_remotely_survives_here_when_edited_here_since() {
+    let (repo, a, b) = two_machines_with_an_index();
+    fs::remove_file(a.path().join(MEMORY_DIR).join("MEMORY.md")).unwrap();
+    push(a.path(), repo.path());
+    write(&b.path().join(MEMORY_DIR).join("n.md"), "n\n");
+    let edited = "- [A](a.md) a\n- [N](n.md) new on B\n";
+    write(&b.path().join(MEMORY_DIR).join("MEMORY.md"), edited);
+
+    pull(b.path(), repo.path());
+
+    assert_eq!(read(&b.path().join(MEMORY_DIR).join("MEMORY.md")), edited);
+}
+
+fn drop_synced_state(claude: &Path) {
+    let record_path = claude.join(".claude-code-sync-tracked.json");
+    let mut record: serde_json::Value = serde_json::from_str(&read(&record_path)).unwrap();
+    let fields = record.as_object_mut().unwrap();
+    fields.remove("synced_hashes");
+    fields.remove("synced_indexes");
+    fs::write(&record_path, record.to_string()).unwrap();
+}
+
+#[test]
+fn an_index_without_a_base_survives_a_remote_deletion() {
+    let (repo, a, b) = two_machines_with_an_index();
+    drop_synced_state(b.path());
+    fs::remove_file(a.path().join(MEMORY_DIR).join("MEMORY.md")).unwrap();
+    push(a.path(), repo.path());
+
+    pull(b.path(), repo.path());
+
+    assert_eq!(
+        read(&b.path().join(MEMORY_DIR).join("MEMORY.md")),
+        INDEX_SEED
+    );
+}
+
+#[test]
+fn a_local_edit_without_a_base_is_kept_by_a_pull() {
+    let (repo, _a, b) =
+        two_machines_in_sync(&[("settings.json", "v1\n"), ("skills/s/SKILL.md", "v1\n")]);
+    claude_code_sync::artifacts::tracked::forget(b.path(), repo.path()).unwrap();
+    write(&b.path().join("settings.json"), "edited on B\n");
+    write(&b.path().join("skills/s/SKILL.md"), "edited on B\n");
+
+    pull(b.path(), repo.path());
+
+    assert_eq!(read(&b.path().join("settings.json")), "edited on B\n");
+    assert_eq!(read(&b.path().join("skills/s/SKILL.md")), "edited on B\n");
+}
+
+#[test]
+fn a_corrupt_record_is_set_aside_and_local_edits_survive_the_pull() {
+    let (repo, _a, b) = two_machines_in_sync(&[("skills/s/SKILL.md", "v1\n")]);
+    fs::write(
+        b.path().join(".claude-code-sync-tracked.json"),
+        "{ truncated",
+    )
+    .unwrap();
+    write(&b.path().join("skills/s/SKILL.md"), "edited on B\n");
+
+    pull(b.path(), repo.path());
+
+    assert_eq!(read(&b.path().join("skills/s/SKILL.md")), "edited on B\n");
+    let set_aside: Vec<String> = fs::read_dir(b.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+        .filter(|name| name.starts_with(".claude-code-sync-tracked.json.corrupt-"))
+        .collect();
+    assert_eq!(set_aside.len(), 1, "{set_aside:?}");
+}
+
+#[test]
+fn a_skill_deleted_here_stays_deleted_after_a_push_with_skills_off() {
+    let (repo, _a, b) =
+        two_machines_in_sync(&[("skills/s/SKILL.md", "v1\n"), ("rules/r.md", "r\n")]);
+    fs::remove_dir_all(b.path().join("skills/s")).unwrap();
+    let mut skills_off = all_on_filter();
+    skills_off.sync_artifacts.skills = false;
+    push_with(b.path(), repo.path(), &skills_off);
+
+    pull(b.path(), repo.path());
+
+    assert!(!b.path().join("skills/s/SKILL.md").exists());
+}
+
+#[test]
+fn a_project_memory_deleted_here_stays_deleted_after_a_push_without_attachments() {
+    let (repo, _a, b) = two_machines_in_sync(&[
+        (&format!("{MEMORY_DIR}/MEMORY.md"), MEMORY_INDEX),
+        (&format!("{MEMORY_DIR}/keep.md"), "keep\n"),
+        (&format!("{MEMORY_DIR}/gone.md"), "gone\n"),
+        ("skills/s/SKILL.md", "v1\n"),
+    ]);
+    fs::remove_file(b.path().join(MEMORY_DIR).join("gone.md")).unwrap();
+    let mut without_attachments = all_on_filter();
+    without_attachments.exclude_attachments = true;
+    push_with(b.path(), repo.path(), &without_attachments);
+
+    pull(b.path(), repo.path());
+
+    assert!(!b.path().join(MEMORY_DIR).join("gone.md").exists());
 }

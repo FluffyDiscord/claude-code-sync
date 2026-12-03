@@ -260,10 +260,9 @@ fn merge_into_id_copy(encoded_copy: &Path, id_copy: &Path, encoded_dir_name: &st
 }
 
 fn merge_memory_indexes(encoded_bytes: &[u8], id_copy: &Path, id_bytes: &[u8]) -> Result<()> {
-    use crate::artifacts::memory_index::merge_memory_index;
+    use crate::artifacts::memory_index::merge_memory_index_3way;
 
-    let (union_with_id_entries, _) = merge_memory_index(encoded_bytes, id_bytes);
-    let (merged, _) = merge_memory_index(id_bytes, &union_with_id_entries);
+    let (merged, _) = merge_memory_index_3way(None, id_bytes, encoded_bytes);
     std::fs::write(id_copy, merged)
         .with_context(|| format!("Failed to write {}", id_copy.display()))
 }
@@ -890,8 +889,8 @@ mod tests {
 
         assert_eq!(
             std::fs::read_to_string(&id_copy).unwrap(),
-            "# Memory\n- [Shared](shared.md) — id version\n- [Id only](id.md) — kept\n\
-             - [Other machine](other.md) — new\n"
+            "# Memory\n- [Shared](shared.md) — id version\n\
+             - [Other machine](other.md) — new\n- [Id only](id.md) — kept\n"
         );
         assert!(!repo.path().join("-home-user-work-shop").exists());
     }
