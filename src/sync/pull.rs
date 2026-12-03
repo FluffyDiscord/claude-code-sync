@@ -481,7 +481,13 @@ pub(crate) fn pull_history_confirmed_by(
             created_paths.len()
         );
 
-        Some(save_snapshot_before_writing(&files_to_snapshot)?)
+        let mut saved = save_snapshot_before_writing(&files_to_snapshot)?;
+        for conflict in detector.conflicts() {
+            saved
+                .snapshot
+                .record_remote_transcript(&conflict.local_file, &conflict.remote_file)?;
+        }
+        Some(saved)
     } else {
         println!("  {} No conflicts - skipping snapshot", "✓".green());
         None
