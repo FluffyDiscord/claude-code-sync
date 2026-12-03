@@ -31,9 +31,7 @@ pub fn conflict_copies_dir(local_file: &Path) -> Result<PathBuf> {
             .unwrap_or_default(),
     };
 
-    Ok(crate::config::ConfigManager::config_dir()?
-        .join(CONFLICT_COPIES_DIR_NAME)
-        .join(project_folder))
+    Ok(conflict_copies_root()?.join(project_folder))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
