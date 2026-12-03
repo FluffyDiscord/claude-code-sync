@@ -1,6 +1,6 @@
 # Architecture
 
-How `claude-code-sync` moves Claude Code history and settings through a git repository. Commands, flags and the config table live in the [README](../README.md#commands). Known bugs are listed in [TODO.md](../TODO.md) and marked "Known bug" below where they apply.
+How `claude-code-sync` moves Claude Code history and settings through a git repository. Commands, flags and the config table live in the [README](../README.md#commands). Known bugs are listed in [TODO.md](../TODO.md).
 
 ## Module map
 
@@ -14,7 +14,7 @@ Every git call shells out to the `git` CLI, so hooks, LFS and credential helpers
 | `src/filter.rs` | `FilterConfig` (the `config.toml` schema), the per-file include filter and the `config` setters. |
 | `src/parser.rs` | JSONL entry parsing and `ConversationSession`, a one-pass summary of a transcript. |
 | `src/merge.rs` | `SmartMerger`, the transcript merge. |
-| `src/conflict.rs` | `ConflictDetector` and the keep-both file naming. |
+| `src/conflict.rs` | `ConflictDetector`, the keep-both file naming and the `conflicts/` folder. |
 | `src/interactive_conflict.rs` | The fallback for transcripts smart merge can't handle, including the keep-both copy, plus `is_interactive` and `ask_confirmation`. |
 | `src/datetime.rs` | Date-time helpers on `time`: RFC 3339 parse, "now" and the shared display formats. |
 | `src/later_timestamps.rs` | `keep_later_timestamps`: merges two files that differ only in date-times. |
@@ -39,7 +39,7 @@ Every git call shells out to the `git` CLI, so hooks, LFS and credential helpers
 | `src/artifacts/denylist.rs` | Paths that never sync. |
 | `src/artifacts/tokens.rs` | `__HOME__` / `__CLAUDE_DIR__` path tokens. |
 | `src/artifacts/tracked.rs` | The per-machine record of synced paths and hashes. |
-| `src/artifacts/union_jsonl.rs`, `memory_index.rs` | The prompt-history and `MEMORY.md` union merges. |
+| `src/artifacts/union_jsonl.rs`, `memory_index.rs` | The prompt-history union merge and the `MEMORY.md` three-way merge. |
 | `src/history/` | `OperationRecord`, `OperationHistory` storage and per-conversation summaries. |
 | `src/undo/` | Snapshots, restore, undo of pull and push, previews and snapshot cleanup. |
 | `src/handlers/` | Command handlers: `config` (wizard, interactive menu, repo selector, export), `history`, `undo`, `purge`, `cleanup-snapshots`, onboarding. |
@@ -65,18 +65,16 @@ flowchart TD
 
 1. Load `state.json` and `config.toml`, then set the sparse checkout (see [Project map](#project-map)).
 2. Commit the managed `.gitattributes` rules if the working tree is clean and they're missing.
-3. With a remote and `--fetch-remote` on, run the git merge (see [Pull merge](#pull-merge)). Commit the attribute rules again afterwards.
-4. Discover transcripts on both sides and pair each repo transcript with its local destination.
+3. Note the current commit. With a remote and `--fetch-remote` on, run the git merge (see [Pull merge](#pull-merge)). Commit the attribute rules again afterwards.
+4. Discover transcripts on both sides and pair each repo transcript with its local destination. An existing local file that discovery skipped, such as one over `max_file_size_bytes`, is read and paired too, so it's merged rather than replaced.
 5. Plan the artifact changes.
-6. Read what the pull will touch into a snapshot, if anything (see [Undo](#undo-snapshots-and-history)). It stays in memory until step 10.
-7. With `--interactive` in a terminal, ask `Pull?`. Answering no stops here: `~/.claude` stays untouched and no snapshot is saved.
-8. Smart-merge every paired transcript whose content differs, then copy remote transcripts that don't exist locally.
+6. With `--interactive` in a terminal, ask `Pull?`. Answering no runs `git reset --keep` back to the commit noted in step 3 and stops: `~/.claude` stays untouched, no snapshot is saved, and `sync` skips its push.
+7. Snapshot what the pull will touch, if anything (see [Undo](#undo-snapshots-and-history)), and save it to disk. A failed save stops the pull before anything is written.
+8. Smart-merge every paired transcript whose content differs, then copy remote transcripts that don't exist locally. The copy never replaces an existing local file.
 9. Apply the artifact plan, then record the synced hashes.
-10. Save the snapshot with the hash of every file the pull wrote or created, append the operation to the history and prune old snapshots. Steps 8–9 run as one write phase: when it fails, step 10 still runs before the error is returned, so `undo pull` reverts what was written.
+10. Add the hash of every file the pull wrote or created to the snapshot, append the operation to the history and prune old snapshots. Steps 8–9 run as one write phase: when it fails, step 10 still runs before the error is returned, so `undo pull` reverts what was written. The history entry points at the snapshot even when updating the snapshot fails.
 
-> Known bug ([TODO.md](../TODO.md)): step 7 asks only after step 3 has merged the remote into the sync repo. Answering no leaves the sync repo merged.
-
-The branch is `--branch`, else the repo's current branch, else `main`. The remote is always `origin`.
+The branch is `--branch`, else the repo's current branch, else `main`. The remote is always `origin`. When `init` or `remote set` adds a remote to a repo without commits, the local branch takes the remote's default branch name.
 
 ### Push
 
@@ -88,9 +86,9 @@ The branch is `--branch`, else the repo's current branch, else `main`. The remot
 6. With `enable_lfs`, run `git lfs install --local` and add the LFS lines.
 7. Write the managed `.gitattributes` rules.
 8. Move repo folders stored under an encoded path into their mapped id.
-9. Copy each transcript whose repo copy differs. A repo copy whose last message is later stays untouched.
+9. Copy each transcript that has entries the repo copy lacks, compared by `uuid`, or by exact JSON for entries without one. When the repo copy also has entries the local one lacks, only the local-only lines are appended to it.
 10. Push the artifacts, record the synced hashes and rewrite the managed `.gitignore` block.
-11. Stage everything (`git add -A`, with `--sparse` on a sparse checkout) and commit. The default message is `Sync <n> sessions at <UTC time>`. Then record the operation with the commit before it.
+11. Stage everything (`git add -A`, with `--sparse` on a sparse checkout) and commit. When step 7 changed `.gitattributes`, `git add --renormalize .` runs too, so a transcript leaving LFS is committed as its real content. The default commit message is `Sync <n> sessions at <UTC time>`. Then record the operation with the commit before it.
 12. With a remote and `--push-remote` on (the default), run `git push origin <branch>` when the branch has commits `origin` lacks. That includes commits left by an earlier failed push, so it runs even when step 11 had nothing to commit.
 
 A failed `git push` makes `push` and `sync` exit with an error after the summary. The local commit and its history entry stay.
@@ -134,6 +132,7 @@ MEMORY.md merge=union
 
 - `merge=union` makes git keep both sides' lines when two machines append to the same transcript, so transcripts rarely reach the conflict resolver.
 - With `enable_lfs`, each `lfs_patterns` entry adds `<pattern> filter=lfs diff=lfs merge=lfs -text`. When both lines match a path, the later line in the file wins for `merge`.
+- Transcripts and prompt history stay out of LFS. A pattern ending in `.jsonl` is skipped with a warning, and writing the managed rules removes any `filter=lfs` line whose pattern ends in `.jsonl`.
 - Adding the rules to an existing repo also runs `git add --renormalize .`, so CRLF files are stored with LF in the same commit.
 
 ### Managed `.gitignore`
@@ -202,7 +201,10 @@ Push drops a local folder that names another machine's home unless it's mapped. 
 
 On every push, a repo folder under a mapped path's encoded name moves into `projects/<id>/`:
 
-- A file that already exists under the id wins. If the dropped copy differs, a warning points at `undo push`.
+- A file missing under the id is moved there. An identical copy is dropped.
+- A differing transcript gets the encoded copy's entries the id copy lacks appended, compared by `uuid`, or by exact line for entries without one.
+- A differing `MEMORY.md` is merged without a base, the id copy's lines winning.
+- Any other differing file is kept beside the id copy as `<stem>.from-<encoded name>.<ext>`, with a warning.
 - The encoded folder is then deleted, and the move lands in the push commit.
 
 ## Pull merge
@@ -222,6 +224,7 @@ The resolver decides per file:
 | Situation | Outcome |
 |---|---|
 | Both sides exist and differ only in date-times | The later date-times are written, no prompt |
+| A `.jsonl` file only one side still has | That side is kept, no prompt |
 | No terminal | The merge is aborted |
 | Terminal | The prompt offers `remote`, `local`, `merge` and `stop` |
 
@@ -239,18 +242,17 @@ Push and every other staging call refuse to run while `MERGE_HEAD` exists.
 
 Pull treats every paired transcript whose content hash differs as a conflict and merges it into the local file:
 
-- Entries with a `uuid` are united by uuid. When both sides hold the same uuid with different content, the later `timestamp` wins, and a tie keeps local.
-- Those entries are rebuilt into a tree from `parentUuid`. The roots are entries with no parent, or whose parent is in neither file, ordered by `timestamp` and then by uuid.
-- Entries no root reaches, such as members of a `parentUuid` cycle, start trees of their own. Every entry of both files is kept.
-- Entries without a `uuid` are united and deduplicated by their exact JSON.
-- The result is sorted by `timestamp` and written over the local transcript. The repo copy changes on the next push.
+- Every local line stays as written, byte for byte, in its order.
+- Remote entries the local file lacks are appended in remote order. Entries match by `uuid`, or by exact JSON when they have none. A uuid the local file already holds keeps the local line.
+- The write re-reads the local file and appends only what it still lacks, through a temp file renamed over the transcript, which keeps the file's permissions. When the file changed between that read and the rename, the write starts over; after 5 attempts it fails.
+- The repo copy changes on the next push.
 
 The merge fails only when a transcript can't be read. Failed transcripts go to a fallback:
 
 - In a terminal, a per-conversation menu shows why the merge failed and offers `local`, `remote`, `both (remote saved as a copy)` and `details`. `details` prints both copies' message counts, last update and hash, then asks again. A final `Apply?` confirms the choices; answering no stops the pull with an error.
 - Without a terminal, every failed transcript gets `both`.
 
-`both` saves the remote copy as `<session>-conflict-<UTC yyyymmdd-HHMMSS>.jsonl` next to the local transcript in `~/.claude/projects`. When a `<session>-conflict-*` copy there already holds the same content, nothing is written, so each distinct remote version is saved once. The remote copy is looked up by its repo path.
+`both` saves the remote copy as `<config dir>/conflicts/<project>/<session>-conflict-<UTC yyyymmdd-HHMMSS>.jsonl`, where `<project>` is the transcript's folder under `~/.claude/projects`. When a `<session>-conflict-*` copy there already holds the same content, nothing is written, so each distinct remote version is saved once. The remote copy is looked up by its repo path. Discovery skips any `.jsonl` whose name contains `-conflict-`, so copies never sync.
 
 Either fallback writes `latest-conflict-report.json`, which `report` reads.
 
@@ -288,19 +290,20 @@ The artifacts engine syncs everything in `~/.claude` besides transcripts. Each c
 | `plans` | `plans/` | `artifacts/plans/` | Overwrite | No | No |
 | `todos` | `todos/` | `artifacts/todos/` | Overwrite | No | No |
 | `prompt-history` | `history.jsonl` | `artifacts/prompt-history/` | Union JSONL | No | No |
-| `attachments` | `projects/` except `*.jsonl` | `<sync_subdirectory>/<project>/` | Overwrite; `MEMORY.md` union | No | `<project>/memory/<file>` only |
+| `attachments` | `projects/` except `*.jsonl` | `<sync_subdirectory>/<project>/` | Overwrite; `MEMORY.md` three-way | No | `<project>/memory/<file>` only |
 
 - Toggles live in `[sync_artifacts]` and default to off. `--enable-artifacts all` and the wizard's preselection skip `hooks`; it turns on only by name.
 - `attachments` has no toggle. It's on unless `exclude_attachments` is set, and it covers only projects that sync on this side.
 - Files sources are stored by file name, so `plugins/installed_plugins.json` lands at `artifacts/plugins/installed_plugins.json`.
 - Directory walks honor `.gitignore` files inside the source dir, include hidden files and don't follow symlinks.
+- A tracked file that a `.gitignore` starts matching while it still exists locally stays in the tracked set. Its repo copy stays unchanged, and other machines never delete it.
 - A file over `max_file_size_bytes` is skipped, but it counts as present so deletion mirroring leaves its repo copy alone.
 
 A new category is a `CategoryId` variant, a `REGISTRY` row and an `ArtifactToggles` field wired into `is_enabled` and `set_enabled`. The registry tests assert the category count.
 
 ### Push and pull of a file
 
-Push writes the repo copy when its bytes differ. Pull compares three versions: the local file, the repo file, and the hash both agreed on at the last sync. The comparison happens in machine form, with path tokens rendered.
+Push writes the repo copy when its bytes differ, unless the local file still matches the synced hash and the repo copy doesn't: then another machine changed it, the repo copy stays, and the next pull takes it. Pull compares three versions: the local file, the repo file, and the hash both agreed on at the last sync. The comparison happens in machine form, with path tokens rendered.
 
 | Since the last synced hash | Pull plan |
 |---|---|
@@ -309,13 +312,13 @@ Push writes the repo copy when its bytes differ. Pull compares three versions: t
 | Both changed, dates only | Write the later dates |
 | Both changed, in a terminal | Ask `remote` / `local` / `merge` |
 | Both changed, no terminal | Keep local and warn |
-| No hash, but the path was tracked here | Treated as both changed |
-| No hash and never tracked | Overwrite local |
+| No hash | Treated as both changed |
 | Local file missing | Create it, unless deletion mirroring applies |
 | Same bytes, executable bit missing here | Set the bit |
 
 - With `pull --interactive` in a terminal, every overwrite, executable-bit fix and deletion asks first.
-- After every pull and push, `record_synced_hashes` stores the SHA-256 of each repo file whose local copy holds the same bytes. A file that differs keeps its previous hash. Union-merged files get no hash.
+- Before each write or deletion, pull re-hashes the local file. One that changed since the plan was made is kept and counted as skipped, with a warning.
+- After every pull and push, `record_synced_hashes` stores the SHA-256 of each repo file whose local copy holds the same bytes. A file that differs keeps its previous hash. `history.jsonl` gets no hash. For `MEMORY.md` the agreed text is stored too, as the base of its [merge](#memory-index-merge). Categories turned off on this machine keep their hashes.
 
 ### File modes
 
@@ -340,15 +343,20 @@ Only the owner executable bit travels:
 
 - A line's identity is its `timestamp`, `project` and `display` fields when it has a `timestamp` or `display`, else the raw line.
 - Lines new to the destination are appended, then all lines are stably sorted by timestamp. A line without one takes the timestamp of the line before it.
+- Pull stages the merge in a temp file and re-reads the local file just before renaming it into place. When the file changed, the merge runs again. After 5 attempts the file is left as it is with a warning, and the next pull merges it. `MEMORY.md` merges and prunes are written the same way.
 
 ### Memory index merge
 
-`MEMORY.md` under a project's `memory/` is merged by link target:
+`MEMORY.md` under a project's `memory/` gets a three-way merge, with this machine's file as local and the repo copy as remote, on push and pull alike:
 
-- An entry is a line starting with `- ` that contains `](target)`.
-- The destination keeps its own lines and order. An entry whose target both sides have takes the incoming text. Entries only the incoming side has are appended.
-- Entries whose target is a sibling file that doesn't exist are then dropped.
-- Push merges into the repo copy; pull merges into the local copy.
+- An entry is a list item (`-`, `*`, `+`, `1.` or `1)`, any indent) with a link. Its identity is the link target, unescaped and percent-decoded, without angle brackets or a title. Any other line is identified by its text. Repeats of one identity count by occurrence.
+- The base is the text both sides last agreed on, kept per path in the tracked record as `synced_indexes`.
+- Only one side changed since the base → that side's file is taken whole.
+- Otherwise local lines keep their order. A line local left unchanged takes the remote's edit, or goes when the remote deleted it. A line local edited keeps its text.
+- A remote line local lacks and didn't delete is inserted after the nearest preceding line the result keeps.
+- No base → nothing is deleted and local text wins. An empty local file without a base takes the remote verbatim.
+- Push then drops entries whose target is a sibling file name with no file in the repo's `memory/` folder. Pull does the same to the local index after deleting memory files.
+- Push writes the result to the repo copy; pull writes it to the local copy.
 
 ### Deletion mirroring
 
@@ -356,18 +364,21 @@ Categories marked "Every file" in the table, plus project memory files, propagat
 
 - `repos`: the repo-relative paths this machine last synced.
 - `synced_hashes`: the agreed hash per path. Their keys also count as tracked.
+- `synced_indexes`: the agreed `MEMORY.md` text per path.
+
+The record is written through a temp file and a rename. A record that can't be parsed is moved to `.claude-code-sync-tracked.json.corrupt-<unix ms>` with a warning; until the next sync records it again, every synced file counts as changed on both sides. Paths and hashes of categories turned off on this machine stay in the record.
 
 Push, when the category's source dir exists:
 
 1. Write the `.synced` marker into `artifacts/<category>/`.
-2. The pushed set is every local file plus tracked paths of projects that don't sync here.
+2. The pushed set is every local file, plus tracked paths of projects that don't sync here, tracked paths whose local file still exists (say, newly matched by a `.gitignore`), and tracked paths whose repo copy changed since its synced hash.
 3. Delete every tracked path missing from the pushed set from the repo, then save the pushed set as the new record.
 
 Pull:
 
 1. A repo file this machine deleted, unchanged in the repo since the last sync, stays deleted. The next push removes it.
 2. A tracked path gone from the repo is deleted locally, after a snapshot.
-3. If the local copy changed since its synced hash, it's kept with a warning, and the next push restores it.
+3. If the local copy changed since its synced hash, or has no synced hash, it's kept with a warning, and the next push restores it.
 
 Guards:
 
@@ -402,6 +413,7 @@ Planning:
 3. A session's age is the latest `timestamp` in any copy, not the file mtime.
 4. Any copy that's unreadable or has no timestamp keeps the whole session.
 5. Each copy takes its sidecars: the `<session>/` dir and any `<session>.*` sibling.
+6. A session that aged out stays when any of its local `.jsonl` files, subagent transcripts included, holds an entry the sync repo's `HEAD` lacks. Entries match by `uuid`, or by exact JSON without one, against the committed file at the same path inside a project folder. The plan counts these as not yet synced.
 
 Running it:
 
@@ -410,7 +422,7 @@ Running it:
 | `purge` | Yes, in a terminal; `--yes` elsewhere | Its own `Purge <n> transcripts older than <d> days` commit, not pushed |
 | `purge_after_sync` | No | None; the removals land in the push commit that follows |
 
-Both refuse to run while the sync repo has uncommitted changes.
+`purge` refuses to run while the sync repo has uncommitted changes. `purge_after_sync` skips the purge with a message instead, and the next sync runs it.
 
 ## Undo, snapshots and history
 
@@ -420,15 +432,14 @@ A snapshot is `<config dir>/snapshots/<uuid>.json` holding the files' bytes base
 
 A pull snapshots only when it has transcript conflicts, transcripts to copy in or artifact changes. It holds:
 
-- the local copies of conflicting transcripts
-- existing local transcripts the pull overwrites that discovery didn't list
+- the local copies of conflicting transcripts, including those discovery skipped
 - every artifact file the pull overwrites, unions or deletes
 - `MEMORY.md` files beside deleted memory files
 - the tracked record
 
-It also lists `deleted_files`: the transcripts, keep-both copies and artifact files the pull creates, and the tracked record when the pull creates it. `written_hashes` holds the SHA-256 of every snapshotted and created file as the pull left it.
+It also lists `deleted_files`: the transcripts, keep-both copies and artifact files the pull creates, and the tracked record when the pull creates it. `written_hashes` holds the SHA-256 of every snapshotted and created file as the pull left it. `absent_after_operation` lists the snapshotted files the pull left missing.
 
-The snapshot is written to disk at the end of the pull, even when the pull failed partway, so a pull cancelled at `Pull?` leaves none.
+The snapshot is written to disk after `Pull?` and before the first write, so a pull cancelled at `Pull?` leaves none. At the end of the pull, even one that failed partway, it's rewritten with the hashes.
 
 Push takes no file snapshot. Its history record stores the commit hash before the push.
 
@@ -438,9 +449,9 @@ After every pull and push, a snapshot is deleted once it's past the 5 newest of 
 
 `undo pull`:
 
-1. Find the newest pull in the history and load its snapshot.
-2. Check that every path in `deleted_files` and the snapshotted files resolves inside the home directory. One outside → stop before touching anything.
-3. Delete each of the `deleted_files` and write back each snapshotted file, skipping any file whose hash differs from `written_hashes`: it changed since the pull and is kept with a warning.
+1. Find the newest pull in the history that has a snapshot, and load it. Pulls that wrote nothing have none and are passed over.
+2. Check that every path in `deleted_files` and the snapshotted files resolves inside the home directory or `<config dir>/conflicts`. One outside → stop before touching anything.
+3. Delete each of the `deleted_files` and write back each snapshotted file, skipping any file that changed since the pull: its hash differs from `written_hashes`, or it's in `absent_after_operation` and exists again. Those are kept with a warning.
 4. Drop that history entry and delete the snapshot file.
 
 `--preview` lists the files step 3 will delete, restore and keep.
@@ -459,7 +470,9 @@ In a terminal, both ask first. Since each successful undo drops its entry, the n
 
 ### Operation history
 
-`operation-history.json` holds the 5 newest operations, pulls and pushes mixed, newest first. Each records its branch, per-conversation summaries, artifact counts and the snapshot path or commit hash. A push records only when it committed something.
+`operation-history.json` holds up to 20 pulls and 20 pushes, newest first. Past 20 of a type, the oldest record of that type without a snapshot or commit hash goes first, else the oldest. Each records its branch, per-conversation summaries, artifact counts and the snapshot path or commit hash. A push records only when it committed something.
+
+When a pull or push records itself and the file can't be parsed, it's moved to `operation-history.json.corrupt-<unix ms>` with a warning and a new history starts. Other commands report the parse error.
 
 ## Self-update
 
@@ -520,8 +533,9 @@ The config dir is:
 |---|---|
 | `config.toml` | `FilterConfig`: filters, LFS, artifacts, project map, purge, merge tool. Missing means defaults. See the [README](../README.md#configuration). |
 | `state.json` | The sync repos: v2 is `{version, active_repo, repos: {name: {sync_repo_path, has_remote, is_cloned_repo, remote_url, description}}}`. A v1 single-repo file is read too. The repo selector, `config --export`, and `remote set` or `remote remove` on `origin` rewrite it as v2. Its presence means "initialized". |
-| `operation-history.json` | The last 5 operations. |
+| `operation-history.json` | Up to 20 pulls and 20 pushes. |
 | `snapshots/` | Undo snapshots. |
+| `conflicts/` | Keep-both transcript copies, as `conflicts/<project>/<session>-conflict-<time>.jsonl`. |
 | `latest-conflict-report.json` | The last transcript conflict report. |
 | `session-summaries.json` | The transcript summary cache. |
 | `claude-code-sync.log` | The log file, rotated to `.log.old` past 10 MB. |
@@ -530,7 +544,7 @@ The config dir is:
 
 Outside the config dir:
 
-- `~/.claude/.claude-code-sync-tracked.json` is the [deletion-mirroring](#deletion-mirroring) record. It's never synced.
+- `~/.claude/.claude-code-sync-tracked.json` is the [deletion-mirroring](#deletion-mirroring) record, with the synced hashes and `MEMORY.md` bases. It's never synced.
 - Init TOML lookup order is `$CLAUDE_CODE_SYNC_INIT_CONFIG`, then `~/.claude-code-sync-init.toml`, then `<config dir>/init.toml`. `config --export` writes `./.claude-code-sync-init.toml`. Format is in the [README](../README.md#non-interactive-setup).
 - An init TOML sets the repo, remote, clone, `exclude_attachments`, `exclude_older_than_days`, `enable_lfs`, `sync_subdirectory`, `use_project_name_only` and `sync_artifacts`.
 
