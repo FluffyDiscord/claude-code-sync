@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::borrow::Cow;
@@ -376,6 +376,30 @@ where
 }
 
 const MAX_WRITE_ATTEMPTS: usize = 5;
+const WAIT_FOR_LINE_BEING_WRITTEN: std::time::Duration = std::time::Duration::from_millis(100);
+
+#[derive(Debug)]
+pub struct TranscriptBusy {
+    pub path: PathBuf,
+    pub ends_in_line_being_written: bool,
+}
+
+impl std::fmt::Display for TranscriptBusy {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let reason = if self.ends_in_line_being_written {
+            "ends in a line still being written"
+        } else {
+            "kept changing while it was being merged"
+        };
+        write!(
+            formatter,
+            "{} {reason}, so it was left as it is; the next sync merges it",
+            self.path.display()
+        )
+    }
+}
+
+impl std::error::Error for TranscriptBusy {}
 
 pub fn write_entries_to_file<P: AsRef<Path>, L: JsonLine>(path: P, entries: &[L]) -> Result<()> {
     write_entries_with(path.as_ref(), entries, || {})
@@ -393,15 +417,23 @@ fn write_entries_with<L: JsonLine>(
     std::fs::create_dir_all(parent)
         .with_context(|| format!("Failed to create directory: {}", parent.display()))?;
 
+    let mut ends_in_line_being_written = false;
     for _ in 0..MAX_WRITE_ATTEMPTS {
-        let held = read_if_present(path)?;
-        let (held_lines, parsed_len) = collect_lines(&held[..], path)?;
+        let mut content = read_if_present(path)?;
+        let held_len = content.len();
+        let (held_lines, parsed_len) = collect_lines(&content[..], path)?;
+        ends_in_line_being_written = content[parsed_len..]
+            .iter()
+            .any(|byte| !byte.is_ascii_whitespace());
+        if ends_in_line_being_written {
+            std::thread::sleep(WAIT_FOR_LINE_BEING_WRITTEN);
+            continue;
+        }
         let appended = crate::merge::lines_to_append(&held_lines, entries)?;
         if appended.is_empty() {
             return Ok(());
         }
 
-        let mut content = held[..parsed_len].to_vec();
         let ends_mid_line = content.last().is_some_and(|byte| *byte != b'\n');
         if ends_mid_line {
             content.push(b'\n');
@@ -422,7 +454,7 @@ fn write_entries_with<L: JsonLine>(
 
         before_replace();
         let current = read_if_present(path)?;
-        if current == held {
+        if current[..] == content[..held_len] {
             staged
                 .persist(path)
                 .with_context(|| format!("Failed to replace {}", path.display()))?;
@@ -430,10 +462,12 @@ fn write_entries_with<L: JsonLine>(
         }
     }
 
-    Err(anyhow!(
-        "{} kept changing while it was being merged, so it was left as it is",
-        path.display()
-    ))
+    let busy = TranscriptBusy {
+        path: path.to_path_buf(),
+        ends_in_line_being_written,
+    };
+    log::warn!("{busy}");
+    Err(busy.into())
 }
 
 fn read_if_present(path: &Path) -> Result<Vec<u8>> {
@@ -666,22 +700,23 @@ mod tests {
     }
 
     #[test]
-    fn a_half_written_last_line_is_skipped_when_reading_and_dropped_when_appending() {
+    fn a_half_written_last_line_is_skipped_when_reading_and_never_written_over() {
         let temp_dir = tempfile::TempDir::new().unwrap();
         let path = temp_dir.path().join("half-written.jsonl");
         let half_written = r#"{"type":"assistant","uuid":"2","time"#;
-        std::fs::write(&path, format!("{}{half_written}", user_line("1"))).unwrap();
+        let before = format!("{}{half_written}", user_line("1"));
+        std::fs::write(&path, &before).unwrap();
 
         let session = ConversationSession::from_file(&path).unwrap();
         assert_eq!(session.message_count(), 1);
         assert_eq!(session.load_entries().unwrap().len(), 1);
 
-        write_entries_to_file(&path, &lines_of(&user_line("3"))).unwrap();
+        let result = write_entries_to_file(&path, &lines_of(&user_line("3")));
 
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            format!("{}{}", user_line("1"), user_line("3"))
-        );
+        let busy = result.unwrap_err();
+        let busy = busy.downcast_ref::<TranscriptBusy>().unwrap();
+        assert!(busy.ends_in_line_being_written);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
     }
 
     #[test]

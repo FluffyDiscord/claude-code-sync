@@ -357,6 +357,27 @@ fn repo_lines_local_lacks_survive_a_push_of_a_later_local_copy() {
 
 #[test]
 #[serial]
+fn a_repo_copy_ending_in_a_half_written_line_is_left_without_stopping_the_push() {
+    let _env = ConfigEnv::new();
+    let pushed = PushedParent::new();
+    append_parent_line(&pushed.repo_parent, "repo-3", "2025-01-02T00:00:00Z");
+    let mut repo_copy = fs::OpenOptions::new()
+        .append(true)
+        .open(&pushed.repo_parent)
+        .unwrap();
+    write!(repo_copy, r#"{{"type":"assistant","uuid":"repo-4","time"#).unwrap();
+    drop(repo_copy);
+    let before = fs::read(&pushed.repo_parent).unwrap();
+    append_parent_line(&pushed.local_parent, "local-3", "2025-01-03T00:00:00Z");
+
+    let plan = pushed.push();
+
+    assert_eq!(plan.modified, 1);
+    assert_eq!(fs::read(&pushed.repo_parent).unwrap(), before);
+}
+
+#[test]
+#[serial]
 fn an_unreadable_repo_copy_is_replaced_by_the_local_transcript() {
     let _env = ConfigEnv::new();
     let pushed = PushedParent::new();
