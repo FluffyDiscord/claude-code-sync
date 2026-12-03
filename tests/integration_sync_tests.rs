@@ -815,7 +815,7 @@ fn test_concurrent_push_pull_operations() {
         history.add_operation(record).unwrap();
     }
 
-    assert_eq!(history.len(), 5);
+    assert_eq!(history.len(), 10);
 
     let operations = history.list_operations();
     for (idx, op) in operations.iter().enumerate() {

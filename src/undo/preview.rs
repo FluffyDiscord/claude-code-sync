@@ -241,16 +241,7 @@ impl UndoPreview {
 pub fn preview_undo_pull(history_path: Option<PathBuf>) -> Result<UndoPreview> {
     let history = OperationHistory::from_path(history_path)?;
 
-    let last_pull = history
-        .get_last_operation_by_type(OperationType::Pull)
-        .ok_or_else(|| anyhow!("No pull operation found in history to undo"))?;
-
-    let snapshot_path = last_pull.snapshot_path.as_ref().ok_or_else(|| {
-        anyhow!(
-            "No snapshot found for last pull operation. \
-                Cannot undo without a snapshot."
-        )
-    })?;
+    let (last_pull, snapshot_path) = super::operations::find_undoable_pull(&history)?;
 
     if !snapshot_path.exists() {
         return Err(anyhow!(

@@ -44,6 +44,10 @@ impl OperationRecord {
         }
     }
 
+    pub fn has_undo_point(&self) -> bool {
+        self.snapshot_path.is_some() || self.commit_hash.is_some()
+    }
+
     pub fn operation_stats(&self) -> std::collections::HashMap<SyncOperation, usize> {
         let mut stats = std::collections::HashMap::new();
         for conv in &self.affected_conversations {
