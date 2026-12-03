@@ -1000,3 +1000,128 @@ fn test_keep_both_saves_each_projects_own_remote_copy_once() {
         );
     }
 }
+
+struct PullFixture {
+    root: TempDir,
+    _restore: common::EnvRestore,
+    local_file: PathBuf,
+}
+
+impl PullFixture {
+    fn config_dir(&self) -> PathBuf {
+        self.root.path().join("cfg/claude-code-sync")
+    }
+
+    fn pull(&self) -> anyhow::Result<claude_code_sync::sync::PullOutcome> {
+        claude_code_sync::sync::pull_history(
+            false,
+            None,
+            false,
+            claude_code_sync::VerbosityLevel::Quiet,
+        )
+    }
+}
+
+fn pull_fixture(
+    filter: claude_code_sync::filter::FilterConfig,
+    remote: &str,
+    local: &str,
+) -> PullFixture {
+    let root = TempDir::new().unwrap();
+    let repo_path = root.path().join("repo");
+    let claude = root.path().join("claude");
+    let config = root.path().join("cfg");
+    fs::create_dir_all(config.join("claude-code-sync")).unwrap();
+    let repo = GitRepo::init(&repo_path).unwrap();
+    let state = SyncState {
+        sync_repo_path: repo_path.clone(),
+        has_remote: false,
+        is_cloned_repo: false,
+    };
+    fs::write(
+        config.join("claude-code-sync/state.json"),
+        serde_json::to_string_pretty(&state).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        config.join("claude-code-sync/config.toml"),
+        toml::to_string_pretty(&filter).unwrap(),
+    )
+    .unwrap();
+
+    let remote_file = repo_path.join("projects/-work-alpha/s1.jsonl");
+    fs::create_dir_all(remote_file.parent().unwrap()).unwrap();
+    fs::write(&remote_file, remote).unwrap();
+    repo.stage_all().unwrap();
+    repo.commit("remote transcript").unwrap();
+
+    let local_file = claude.join("projects/-work-alpha/s1.jsonl");
+    if !local.is_empty() {
+        fs::create_dir_all(local_file.parent().unwrap()).unwrap();
+        fs::write(&local_file, local).unwrap();
+    }
+
+    let restore = common::EnvRestore::capture();
+    common::point_env_at(root.path(), &claude, &config);
+    PullFixture {
+        root,
+        _restore: restore,
+        local_file,
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn pull_merges_into_a_local_transcript_over_the_size_limit() {
+    let local = transcript("s1", &["1", "2", "3", "4", "5"]);
+    let remote = transcript("s1", &["1", "2", "r"]);
+    let remote_only_line = remote.lines().nth(2).unwrap();
+    let filter = claude_code_sync::filter::FilterConfig {
+        max_file_size_bytes: (remote.len() + 10) as u64,
+        ..common::every_project_filter()
+    };
+    let fixture = pull_fixture(filter, &remote, &local);
+
+    fixture.pull().unwrap();
+
+    assert_eq!(
+        fs::read_to_string(&fixture.local_file).unwrap(),
+        format!("{local}{remote_only_line}\n")
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn pull_writes_nothing_when_it_cannot_save_the_snapshot_first() {
+    let local = transcript("s1", &["1", "2", "3"]);
+    let remote = transcript("s1", &["1", "2", "r"]);
+    let fixture = pull_fixture(common::every_project_filter(), &remote, &local);
+    fs::write(fixture.config_dir().join("snapshots"), "not a directory").unwrap();
+
+    let pulled = fixture.pull();
+
+    assert!(pulled.is_err());
+    assert_eq!(fs::read_to_string(&fixture.local_file).unwrap(), local);
+}
+
+#[test]
+#[serial_test::serial]
+fn pull_sets_an_unreadable_history_aside_instead_of_overwriting_it() {
+    let remote = transcript("s1", &["1", "2"]);
+    let fixture = pull_fixture(common::every_project_filter(), &remote, "");
+    let unreadable_history = "{\"operations\":[{\"timestamp\":\"bad\"}]}";
+    let history_path = fixture.config_dir().join("operation-history.json");
+    fs::write(&history_path, unreadable_history).unwrap();
+
+    fixture.pull().unwrap();
+
+    let set_aside: Vec<String> = fs::read_dir(fixture.config_dir())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.to_string_lossy().contains(".corrupt-"))
+        .map(|path| fs::read_to_string(path).unwrap())
+        .collect();
+    let history = OperationHistory::from_path(Some(history_path)).unwrap();
+    assert_eq!(set_aside, vec![unreadable_history.to_string()]);
+    assert_eq!(history.len(), 1);
+}

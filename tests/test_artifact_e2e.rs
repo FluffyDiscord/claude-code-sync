@@ -374,7 +374,7 @@ fn test_undo_pull_after_a_failed_pull_removes_what_it_wrote() {
 
 #[test]
 #[serial]
-fn test_undo_pull_restores_a_local_file_discovery_skipped() {
+fn test_pull_keeps_a_local_transcript_it_cannot_read() {
     let _restore = EnvRestore::capture();
     let repo = TempDir::new().unwrap();
     init_git_repo(repo.path());
@@ -386,16 +386,8 @@ fn test_undo_pull_restores_a_local_file_discovery_skipped() {
     let local = write_transcript(&machine, unparseable);
 
     pull_history(false, None, false, VerbosityLevel::Quiet).unwrap();
-    assert_eq!(fs::read_to_string(&local).unwrap(), REMOTE_TRANSCRIPT);
 
-    let undo = claude_code_sync::undo::undo_pull(None, Some(&machine.home));
-
-    assert_eq!(
-        fs::read_to_string(&local).unwrap(),
-        unparseable,
-        "undo pull restores the file the pull overwrote; undo returned {undo:?}"
-    );
-    assert!(undo.is_ok(), "undo pull failed: {undo:?}");
+    assert_eq!(fs::read_to_string(&local).unwrap(), unparseable);
 }
 
 #[test]

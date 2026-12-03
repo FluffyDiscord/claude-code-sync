@@ -1,9 +1,10 @@
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use colored::Colorize;
 use indicatif::ProgressIterator;
 use inquire::Confirm;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use crate::conflict::ConflictDetector;
 use crate::filter::FilterConfig;
@@ -53,6 +54,21 @@ fn settle_conflict(
         return Ok(ConflictChoice::WriteMerged(merged));
     }
 
+    let is_transcript = file.path.ends_with(".jsonl");
+    let kept_side = match (&file.local, &file.remote) {
+        (Some(_), None) if is_transcript => Some(ConflictChoice::KeepLocal),
+        (None, Some(_)) if is_transcript => Some(ConflictChoice::TakeRemote),
+        _ => None,
+    };
+    if let Some(choice) = kept_side {
+        println!(
+            "  {} {}: kept the side that still has the transcript",
+            "✓".green(),
+            file.path
+        );
+        return Ok(choice);
+    }
+
     if !can_ask {
         return Ok(ConflictChoice::AbortMerge);
     }
@@ -62,16 +78,54 @@ fn settle_conflict(
 const PARTIAL_PULL_UNDO_HINT: &str =
     "The pull stopped partway. Run `claude-code-sync undo pull` to undo what it wrote.";
 
-fn save_pull_snapshot(
-    mut snapshot: Snapshot,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PullOutcome {
+    Pulled,
+    Declined,
+}
+
+pub(crate) type PullConfirmation<'a> = Option<&'a dyn Fn() -> Result<bool>>;
+
+fn ask_to_pull() -> Result<bool> {
+    Confirm::new("Pull?")
+        .with_default(true)
+        .prompt()
+        .context("Failed to get confirmation")
+}
+
+pub(crate) fn terminal_confirmation(interactive: bool) -> PullConfirmation<'static> {
+    let can_ask = interactive && interactive_conflict::is_interactive();
+    can_ask.then_some(&ask_to_pull as &dyn Fn() -> Result<bool>)
+}
+
+struct SavedSnapshot {
+    snapshot: Snapshot,
+    path: PathBuf,
+}
+
+fn save_snapshot_before_writing(files_to_snapshot: &[PathBuf]) -> Result<SavedSnapshot> {
+    warn_large_files(files_to_snapshot);
+
+    let snapshot = Snapshot::create(OperationType::Pull, files_to_snapshot.iter(), None)
+        .context("Failed to create snapshot before pull")?;
+    let path = snapshot
+        .save_to_disk(None)
+        .context("Failed to save the snapshot before pull; nothing was written to ~/.claude")?;
+
+    Ok(SavedSnapshot { snapshot, path })
+}
+
+fn save_pull_result(
+    saved: SavedSnapshot,
     created_paths: Vec<String>,
     verbosity: crate::VerbosityLevel,
-) -> Result<PathBuf> {
+) -> Result<()> {
+    let SavedSnapshot { mut snapshot, path } = saved;
     snapshot
         .record_pull_result(created_paths)
         .context("Failed to record the files the pull wrote")?;
-    let path = snapshot
-        .save_to_disk(None)
+    snapshot
+        .save_to_disk(path.parent())
         .context("Failed to save snapshot to disk")?;
 
     if verbosity != crate::VerbosityLevel::Quiet {
@@ -86,7 +140,83 @@ fn save_pull_snapshot(
         );
     }
 
-    Ok(path)
+    Ok(())
+}
+
+fn add_to_history(operation_record: OperationRecord) {
+    let mut history = match OperationHistory::load_for_update() {
+        Ok(history) => history,
+        Err(error) => {
+            log::warn!(
+                "Failed to load the operation history, so this pull is not recorded: {error:#}"
+            );
+            return;
+        }
+    };
+
+    if let Err(error) = history.add_operation(operation_record) {
+        log::warn!("Failed to record this pull in the operation history: {error:#}");
+    }
+}
+
+fn record_pull(
+    saved_snapshot: Option<SavedSnapshot>,
+    created_paths: Vec<String>,
+    mut operation_record: OperationRecord,
+    verbosity: crate::VerbosityLevel,
+) -> Result<()> {
+    operation_record.snapshot_path = saved_snapshot.as_ref().map(|saved| saved.path.clone());
+    let saved_result = saved_snapshot
+        .map(|saved| save_pull_result(saved, created_paths, verbosity))
+        .transpose();
+
+    add_to_history(operation_record);
+
+    saved_result.map(|_| ())
+}
+
+fn undo_merge(repo: &GitRepo, repo_path: &Path, head_before_merge: &str) -> Result<()> {
+    let current_head = repo.current_commit_hash()?;
+    let merged = current_head != head_before_merge;
+    if !merged {
+        return Ok(());
+    }
+
+    let output = Command::new("git")
+        .args(["reset", "--keep", "--quiet", head_before_merge])
+        .current_dir(repo_path)
+        .output()
+        .context("Failed to run 'git reset'")?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "Failed to reset the sync repository to {head_before_merge}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+
+    Ok(())
+}
+
+fn read_undiscovered_locals<'a>(
+    destinations: impl Iterator<Item = &'a Path>,
+    discovered: &HashMap<&Path, &ConversationSession>,
+) -> Vec<ConversationSession> {
+    destinations
+        .filter(|destination| !discovered.contains_key(destination))
+        .filter(|destination| destination.exists())
+        .filter_map(
+            |destination| match ConversationSession::from_file(destination) {
+                Ok(session) => Some(session),
+                Err(error) => {
+                    log::warn!(
+                        "Kept {} as it is; failed to read it to merge the remote copy: {error:#}",
+                        destination.display()
+                    );
+                    None
+                }
+            },
+        )
+        .collect()
 }
 
 pub fn pull_history(
@@ -94,7 +224,23 @@ pub fn pull_history(
     branch: Option<&str>,
     interactive: bool,
     verbosity: crate::VerbosityLevel,
-) -> Result<()> {
+) -> Result<PullOutcome> {
+    pull_history_confirmed_by(
+        fetch_remote,
+        branch,
+        interactive,
+        verbosity,
+        terminal_confirmation(interactive),
+    )
+}
+
+pub(crate) fn pull_history_confirmed_by(
+    fetch_remote: bool,
+    branch: Option<&str>,
+    interactive: bool,
+    verbosity: crate::VerbosityLevel,
+    confirm_pull: PullConfirmation,
+) -> Result<PullOutcome> {
     use crate::VerbosityLevel;
 
     if verbosity != VerbosityLevel::Quiet {
@@ -113,6 +259,7 @@ pub fn pull_history(
         .unwrap_or_else(|| "main".to_string());
 
     super::commit_sync_attributes(&repo, &state.sync_repo_path)?;
+    let head_before_merge = repo.current_commit_hash().ok();
 
     if fetch_remote && state.has_remote {
         println!("  {} from remote...", "Fetching".cyan());
@@ -153,17 +300,34 @@ pub fn pull_history(
     if verbosity != VerbosityLevel::Quiet {
         println!("  {} conflicts...", "Detecting".cyan());
     }
-    let local_by_path: HashMap<&Path, &ConversationSession> = local_sessions
-        .iter()
-        .map(|session| (session.file_path.as_path(), session))
-        .collect();
-    let paired: Vec<(&ConversationSession, &ConversationSession)> = remote_sessions
+    let remote_destinations: Vec<(&ConversationSession, PathBuf)> = remote_sessions
         .iter()
         .filter_map(|remote| {
             let destination =
                 local_destination(remote, &remote_projects_dir, &claude_dir, &filter)?;
+            Some((remote, destination))
+        })
+        .collect();
+    let discovered_by_path: HashMap<&Path, &ConversationSession> = local_sessions
+        .iter()
+        .map(|session| (session.file_path.as_path(), session))
+        .collect();
+    let undiscovered_locals = read_undiscovered_locals(
+        remote_destinations
+            .iter()
+            .map(|(_, destination)| destination.as_path()),
+        &discovered_by_path,
+    );
+    let local_by_path: HashMap<&Path, &ConversationSession> = local_sessions
+        .iter()
+        .chain(&undiscovered_locals)
+        .map(|session| (session.file_path.as_path(), session))
+        .collect();
+    let paired: Vec<(&ConversationSession, &ConversationSession)> = remote_destinations
+        .iter()
+        .filter_map(|(remote, destination)| {
             let local = local_by_path.get(destination.as_path())?;
-            Some((*local, remote))
+            Some((*local, *remote))
         })
         .collect();
 
@@ -174,14 +338,11 @@ pub fn pull_history(
         crate::artifacts::engine::plan_pull(&claude_home_dir()?, &state.sync_repo_path, &filter)?;
     artifact_plan.can_ask = interactive_conflict::is_interactive();
 
-    let (undiscovered_to_overwrite, transcripts_to_create): (Vec<PathBuf>, Vec<PathBuf>) =
-        remote_sessions
-            .iter()
-            .filter_map(|remote| {
-                local_destination(remote, &remote_projects_dir, &claude_dir, &filter)
-            })
-            .filter(|destination| !local_by_path.contains_key(destination.as_path()))
-            .partition(|destination| destination.exists());
+    let transcripts_to_create: Vec<&PathBuf> = remote_destinations
+        .iter()
+        .map(|(_, destination)| destination)
+        .filter(|destination| !destination.exists())
+        .collect();
 
     let mut created_paths = artifact_plan.created_paths();
     created_paths.extend(
@@ -193,35 +354,7 @@ pub fn pull_history(
     let merges_conflicts = detector.has_conflicts();
     let writes_artifacts = !artifact_plan.is_empty();
     let creates_transcripts = !transcripts_to_create.is_empty();
-    let overwrites_undiscovered = !undiscovered_to_overwrite.is_empty();
-    let writes_anything =
-        merges_conflicts || writes_artifacts || creates_transcripts || overwrites_undiscovered;
-
-    let snapshot = if writes_anything {
-        let mut files_to_snapshot: Vec<PathBuf> = detector
-            .conflicts()
-            .iter()
-            .map(|c| c.local_file.clone())
-            .collect();
-        files_to_snapshot.extend(artifact_plan.paths_to_snapshot());
-        files_to_snapshot.extend(undiscovered_to_overwrite);
-
-        println!(
-            "  {} snapshot of {} files to be modified ({} to be created)...",
-            "Creating".cyan(),
-            files_to_snapshot.len(),
-            created_paths.len()
-        );
-
-        warn_large_files(&files_to_snapshot);
-
-        let snapshot = Snapshot::create(OperationType::Pull, files_to_snapshot.iter(), None)
-            .context("Failed to create snapshot before pull")?;
-        Some(snapshot)
-    } else {
-        println!("  {} No conflicts - skipping snapshot", "✓".green());
-        None
-    };
+    let writes_anything = merges_conflicts || writes_artifacts || creates_transcripts;
 
     if verbosity != VerbosityLevel::Quiet {
         println!();
@@ -256,17 +389,37 @@ pub fn pull_history(
         println!();
     }
 
-    if interactive && interactive_conflict::is_interactive() {
-        let confirm = Confirm::new("Pull?")
-            .with_default(true)
-            .prompt()
-            .context("Failed to get confirmation")?;
-
-        if !confirm {
+    if let Some(confirm) = confirm_pull {
+        let confirmed = confirm()?;
+        if !confirmed {
+            if let Some(head) = &head_before_merge {
+                undo_merge(&repo, &state.sync_repo_path, head)?;
+            }
             println!("\n{}", "Pull cancelled.".yellow());
-            return Ok(());
+            return Ok(PullOutcome::Declined);
         }
     }
+
+    let saved_snapshot = if writes_anything {
+        let mut files_to_snapshot: Vec<PathBuf> = detector
+            .conflicts()
+            .iter()
+            .map(|c| c.local_file.clone())
+            .collect();
+        files_to_snapshot.extend(artifact_plan.paths_to_snapshot());
+
+        println!(
+            "  {} snapshot of {} files to be modified ({} to be created)...",
+            "Creating".cyan(),
+            files_to_snapshot.len(),
+            created_paths.len()
+        );
+
+        Some(save_snapshot_before_writing(&files_to_snapshot)?)
+    } else {
+        println!("  {} No conflicts - skipping snapshot", "✓".green());
+        None
+    };
 
     let mut affected_conversations: Vec<ConversationSummary> = Vec::new();
     let mut added_count = 0;
@@ -492,6 +645,8 @@ pub fn pull_history(
                     modified_count += 1;
                     SyncOperation::Modified
                 }
+            } else if dest_path.exists() {
+                continue;
             } else {
                 added_count += 1;
                 SyncOperation::Added
@@ -550,51 +705,32 @@ pub fn pull_history(
         Ok(artifact_report)
     };
     let written = write_pull();
-    let wrote_everything = written.is_ok();
-
-    let saved_snapshot = snapshot
-        .map(|snapshot| save_pull_snapshot(snapshot, created_paths, verbosity))
-        .transpose();
-    let snapshot_path = match saved_snapshot {
-        Ok(path) => path,
-        Err(error) if !wrote_everything => {
-            log::warn!("{error:#}");
-            None
-        }
-        Err(error) => return Err(error),
-    };
-    let undo_available = snapshot_path.is_some();
+    let undo_available = saved_snapshot.is_some();
 
     let mut operation_record = OperationRecord::new(
         OperationType::Pull,
         Some(branch_name.clone()),
         affected_conversations.clone(),
     );
-
-    operation_record.snapshot_path = snapshot_path;
     if let Ok(report) = &written {
         operation_record.artifact_counts = report.counts.clone();
     }
 
-    let mut history = match OperationHistory::load() {
-        Ok(h) => h,
-        Err(e) => {
-            log::warn!("Failed to load operation history: {}", e);
-            log::info!("Creating new history...");
-            OperationHistory::default()
-        }
-    };
-
-    if let Err(e) = history.add_operation(operation_record) {
-        log::warn!("Failed to save operation to history: {}", e);
-        log::info!("Pull completed successfully, but history was not updated.");
-    }
+    let recorded = record_pull(saved_snapshot, created_paths, operation_record, verbosity);
 
     let artifact_report = match written {
         Ok(report) => report,
-        Err(error) if undo_available => return Err(error.context(PARTIAL_PULL_UNDO_HINT)),
-        Err(error) => return Err(error),
+        Err(error) => {
+            if let Err(record_error) = recorded {
+                log::warn!("{record_error:#}");
+            }
+            if undo_available {
+                return Err(error.context(PARTIAL_PULL_UNDO_HINT));
+            }
+            return Err(error);
+        }
     };
+    recorded?;
 
     println!("\n{}", "=== Pull Summary ===".bold().cyan());
 
@@ -692,7 +828,7 @@ pub fn pull_history(
         log::warn!("Failed to cleanup old snapshots: {}", e);
     }
 
-    Ok(())
+    Ok(PullOutcome::Pulled)
 }
 
 #[cfg(test)]
@@ -700,12 +836,73 @@ mod tests {
     use super::*;
 
     fn conflicted(local: Option<&str>, remote: Option<&str>) -> ConflictedFile {
+        conflicted_at("artifacts/plugins/known_marketplaces.json", local, remote)
+    }
+
+    fn conflicted_at(path: &str, local: Option<&str>, remote: Option<&str>) -> ConflictedFile {
         ConflictedFile {
-            path: "artifacts/plugins/known_marketplaces.json".to_string(),
+            path: path.to_string(),
             base: None,
             local: local.map(|text| text.as_bytes().to_vec()),
             remote: remote.map(|text| text.as_bytes().to_vec()),
         }
+    }
+
+    #[test]
+    fn a_transcript_deleted_on_one_side_keeps_the_side_that_changed_it() {
+        let filter = FilterConfig::default();
+        let transcript = "projects/-work-alpha/s1.jsonl";
+        let cases = [
+            (
+                "deleted remotely",
+                conflicted_at(transcript, Some("{\"uuid\":\"2\"}"), None),
+                ConflictChoice::KeepLocal,
+            ),
+            (
+                "deleted locally",
+                conflicted_at(transcript, None, Some("{\"uuid\":\"2\"}")),
+                ConflictChoice::TakeRemote,
+            ),
+        ];
+
+        for (name, file, expected) in cases {
+            let choice = settle_conflict(&file, false, &filter).unwrap();
+            assert_eq!(choice, expected, "{name}");
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_pull_is_recorded_with_its_snapshot_when_finishing_the_snapshot_fails() {
+        let config_dir = tempfile::TempDir::new().unwrap();
+        let previous_config_dir = std::env::var("CLAUDE_CODE_SYNC_CONFIG_DIR").ok();
+        std::env::set_var("CLAUDE_CODE_SYNC_CONFIG_DIR", config_dir.path());
+        let merged_file = config_dir.path().join("s1.jsonl");
+        std::fs::write(&merged_file, "{}\n").unwrap();
+        let saved = save_snapshot_before_writing(std::slice::from_ref(&merged_file)).unwrap();
+        let snapshot_path = saved.path.clone();
+        std::fs::remove_file(&merged_file).unwrap();
+        std::fs::create_dir(&merged_file).unwrap();
+
+        let recorded = record_pull(
+            Some(saved),
+            Vec::new(),
+            OperationRecord::new(OperationType::Pull, None, Vec::new()),
+            crate::VerbosityLevel::Quiet,
+        );
+
+        let history = OperationHistory::load().unwrap();
+        let last_pull = history.get_last_operation_by_type(OperationType::Pull);
+        match previous_config_dir {
+            Some(value) => std::env::set_var("CLAUDE_CODE_SYNC_CONFIG_DIR", value),
+            None => std::env::remove_var("CLAUDE_CODE_SYNC_CONFIG_DIR"),
+        }
+        assert!(recorded.is_err());
+        assert_eq!(
+            last_pull.and_then(|record| record.snapshot_path.clone()),
+            Some(snapshot_path.clone())
+        );
+        assert!(snapshot_path.exists());
     }
 
     #[test]
