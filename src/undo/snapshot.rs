@@ -1,11 +1,13 @@
 use anyhow::{Context, Result};
 use colored::Colorize;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
+use super::lines;
+use crate::artifacts::tracked::hash_content;
 use crate::history::OperationType;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,13 +36,20 @@ pub struct Snapshot {
 
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub absent_after_operation: Vec<String>,
+
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub lines_added_by_pull: HashMap<String, Vec<String>>,
+
+    #[serde(skip)]
+    pub(super) remote_lines: HashMap<String, HashSet<String>>,
 }
 
-fn read_hash(path: &str) -> Result<Option<String>> {
+pub(super) fn read_if_present(path: impl AsRef<Path>) -> Result<Option<Vec<u8>>> {
+    let path = path.as_ref();
     match fs::read(path) {
-        Ok(content) => Ok(Some(crate::artifacts::tracked::hash_content(&content))),
-        Err(_) if !Path::new(path).exists() => Ok(None),
-        Err(e) => Err(e).with_context(|| format!("Failed to read {path}")),
+        Ok(content) => Ok(Some(content)),
+        Err(_) if !path.exists() => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("Failed to read {}", path.display())),
     }
 }
 
@@ -120,7 +129,23 @@ impl Snapshot {
             deleted_files: Vec::new(),
             written_hashes: HashMap::new(),
             absent_after_operation: Vec::new(),
+            lines_added_by_pull: HashMap::new(),
+            remote_lines: HashMap::new(),
         })
+    }
+
+    pub fn record_remote_transcript(
+        &mut self,
+        local_file: &Path,
+        remote_file: &Path,
+    ) -> Result<()> {
+        let remote = fs::read(remote_file)
+            .with_context(|| format!("Failed to read {}", remote_file.display()))?;
+        self.remote_lines.insert(
+            local_file.to_string_lossy().to_string(),
+            lines::identities(&remote),
+        );
+        Ok(())
     }
 
     pub fn record_pull_result<I>(&mut self, created_paths: I) -> Result<()>
@@ -129,26 +154,48 @@ impl Snapshot {
     {
         let saved_paths: Vec<String> = self.files.keys().cloned().collect();
         for path in saved_paths {
-            match read_hash(&path)? {
-                Some(hash) => {
-                    self.written_hashes.insert(path, hash);
+            match read_if_present(&path)? {
+                Some(content) => {
+                    if lines::is_transcript(&path) {
+                        self.record_lines_added_by_pull(&path, &content);
+                    }
+                    self.written_hashes.insert(path, hash_content(&content));
                 }
                 None => self.absent_after_operation.push(path),
             }
         }
         for path in created_paths {
-            if let Some(hash) = read_hash(&path)? {
-                self.written_hashes.insert(path.clone(), hash);
+            if let Some(content) = read_if_present(&path)? {
+                self.written_hashes
+                    .insert(path.clone(), hash_content(&content));
                 self.deleted_files.push(path);
             }
         }
         Ok(())
     }
 
+    fn record_lines_added_by_pull(&mut self, path: &str, after_pull: &[u8]) {
+        let before_pull = lines::identities(&self.files[path]);
+        let remote = self.remote_lines.get(path);
+        let mut added: Vec<String> = lines::identities(after_pull)
+            .into_iter()
+            .filter(|identity| !before_pull.contains(identity))
+            .filter(|identity| remote.is_none_or(|remote| remote.contains(identity)))
+            .collect();
+        added.sort();
+        self.lines_added_by_pull.insert(path.to_string(), added);
+    }
+
+    pub(super) fn removes_lines_added_by_pull(&self, path: &str) -> bool {
+        self.lines_added_by_pull.contains_key(path) && Path::new(path).exists()
+    }
+
     pub fn list_files_to_restore(&self) -> Vec<String> {
         self.files
             .keys()
-            .filter(|path| !self.has_changed_since_pull(path))
+            .filter(|path| {
+                self.removes_lines_added_by_pull(path) || !self.has_changed_since_pull(path)
+            })
             .cloned()
             .collect()
     }
@@ -171,23 +218,31 @@ impl Snapshot {
         self.files
             .keys()
             .chain(created_files_still_present)
+            .filter(|path| !self.removes_lines_added_by_pull(path))
             .filter(|path| self.has_changed_since_pull(path))
             .cloned()
             .collect()
     }
 
-    fn has_changed_since_pull(&self, path: &str) -> bool {
-        let Ok(current_hash) = read_hash(path) else {
+    pub(super) fn has_changed_since_pull(&self, path: &str) -> bool {
+        let Ok(current) = read_if_present(path) else {
             return false;
         };
-        let was_absent_after_operation = self.absent_after_operation.iter().any(|p| p == path);
-        if was_absent_after_operation {
-            return current_hash.is_some();
+        self.differs_from_pull_result(path, current.as_deref())
+    }
+
+    pub(super) fn differs_from_pull_result(&self, path: &str, current: Option<&[u8]>) -> bool {
+        if self.was_absent_after_pull(path) {
+            return current.is_some();
         }
         let Some(written_hash) = self.written_hashes.get(path) else {
             return false;
         };
-        current_hash.as_ref() != Some(written_hash)
+        current.map(hash_content).as_ref() != Some(written_hash)
+    }
+
+    pub(super) fn was_absent_after_pull(&self, path: &str) -> bool {
+        self.absent_after_operation.iter().any(|p| p == path)
     }
 
     pub fn save_to_disk(&self, custom_path: Option<&Path>) -> Result<PathBuf> {

@@ -46,6 +46,8 @@ pub(super) fn metadata_only_snapshot(
         deleted_files: Vec::new(),
         written_hashes: HashMap::new(),
         absent_after_operation: Vec::new(),
+        lines_added_by_pull: HashMap::new(),
+        remote_lines: HashMap::new(),
     }
 }
 
