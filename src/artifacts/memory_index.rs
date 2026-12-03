@@ -197,7 +197,7 @@ fn texts_by_key(lines: &[(LineKey, String)]) -> HashMap<&LineKey, &str> {
         .collect()
 }
 
-fn count_new_entries(local: &[u8], merged: &[u8]) -> usize {
+pub fn count_new_entries(local: &[u8], merged: &[u8]) -> usize {
     let local_lines = keyed_lines(local);
     let local_keys: HashSet<&LineKey> = local_lines.iter().map(|(key, _)| key).collect();
     keyed_lines(merged)
@@ -290,39 +290,6 @@ pub fn merge_memory_index_3way(
     (merged.into_bytes(), added)
 }
 
-pub fn merge_memory_index(dest: &[u8], incoming: &[u8]) -> (Vec<u8>, usize) {
-    let dest_lines = keyed_lines(dest);
-    let incoming_entries: Vec<(LineKey, String)> = keyed_lines(incoming)
-        .into_iter()
-        .filter(|(key, _)| matches!(key.0, LineIdentity::Entry(_)))
-        .collect();
-    let incoming_texts = texts_by_key(&incoming_entries);
-
-    if dest.is_empty() {
-        return (incoming.to_vec(), incoming_entries.len());
-    }
-
-    let mut merged = String::new();
-    for (key, text) in &dest_lines {
-        let text = incoming_texts.get(key).copied().unwrap_or(text);
-        merged.push_str(text);
-        merged.push('\n');
-    }
-
-    let dest_keys: HashSet<&LineKey> = dest_lines.iter().map(|(key, _)| key).collect();
-    let mut added = 0;
-    for (key, text) in &incoming_entries {
-        if dest_keys.contains(key) {
-            continue;
-        }
-        merged.push_str(text);
-        merged.push('\n');
-        added += 1;
-    }
-
-    (merged.into_bytes(), added)
-}
-
 pub fn drop_entries_without_file(index: &[u8], memory_dir: &std::path::Path) -> Vec<u8> {
     let mut kept = String::new();
     let mut dropped_any = false;
@@ -382,67 +349,37 @@ mod tests {
 
     #[test]
     fn merging_the_same_entries_again_changes_nothing() {
-        let one = b"# Memory index\n\n- [a](a.md) hook A\n- [b](b.md) hook B\n";
-        let two = b"# Memory index\n\n- [b](b.md) hook B\n- [a](a.md) hook A\n";
+        let one = "# Memory index\n\n- [a](a.md) hook A\n- [b](b.md) hook B\n";
+        let two = "# Memory index\n\n- [b](b.md) hook B\n- [a](a.md) hook A\n";
 
-        let (merged, added) = merge_memory_index(one, two);
+        let (merged, added) = merge3(None, one, two);
 
-        assert_eq!(merged, one.to_vec(), "same entries, so nothing to add");
+        assert_eq!(merged, one, "same entries, so nothing to add");
         assert_eq!(added, 0);
-        assert_eq!(merge_memory_index(&merged, one).0, merged);
-        assert_eq!(merge_memory_index(&merged, two).0, merged);
-    }
-
-    #[test]
-    fn both_machines_end_up_with_every_entry() {
-        let mut machine_a = b"# Index\n\n- [a](a.md) from A\n".to_vec();
-        let mut repo = machine_a.clone();
-        let machine_b = b"# Index\n\n- [b](b.md) from B\n".to_vec();
-
-        repo = merge_memory_index(&repo, &machine_b).0;
-        let machine_b = merge_memory_index(&machine_b, &repo).0;
-        machine_a = merge_memory_index(&machine_a, &repo).0;
-
-        for index in [&machine_a, &machine_b, &repo] {
-            let text = String::from_utf8(index.clone()).unwrap();
-            assert!(text.contains("[a](a.md)"), "{text}");
-            assert!(text.contains("[b](b.md)"), "{text}");
-        }
-        assert_eq!(merge_memory_index(&repo, &machine_a).0, repo);
-        assert_eq!(merge_memory_index(&machine_a, &repo).0, machine_a);
+        assert_eq!(merge3(None, &merged, one).0, merged);
+        assert_eq!(merge3(None, &merged, two).0, merged);
     }
 
     #[test]
     fn headings_blank_lines_and_prose_are_kept_where_they_are() {
-        let dest = b"# Memory index\n\n## Work\n- [a](a.md) hook A\n\n## Personal\n- [b](b.md) hook B\n\nSee also the README.\n";
-        let incoming = b"- [a](a.md) hook A\n- [c](c.md) hook C\n";
-
-        let (merged, added) = merge_memory_index(dest, incoming);
+        let local = "# Memory index\n\n## Work\n- [a](a.md) hook A\n\n## Personal\n- [b](b.md) hook B\n\nSee also the README.\n";
+        let remote = "- [a](a.md) hook A\n- [c](c.md) hook C\n";
 
         assert_eq!(
-            String::from_utf8(merged).unwrap(),
-            "# Memory index\n\n## Work\n- [a](a.md) hook A\n\n## Personal\n- [b](b.md) hook B\n\nSee also the README.\n- [c](c.md) hook C\n"
+            merge3(None, local, remote),
+            (
+                "# Memory index\n\n## Work\n- [a](a.md) hook A\n- [c](c.md) hook C\n\n## Personal\n- [b](b.md) hook B\n\nSee also the README.\n".to_string(),
+                1
+            )
         );
-        assert_eq!(added, 1);
     }
 
     #[test]
-    fn an_empty_index_takes_the_other_side_verbatim() {
-        let incoming = b"# Index\n\n- [a](a.md) hook A\n";
-        let (merged, added) = merge_memory_index(b"", incoming);
-        assert_eq!(merged, incoming.to_vec());
-        assert_eq!(added, 1);
-    }
+    fn a_sparser_index_without_a_base_cannot_drop_entries() {
+        let rich = "# Memory index\n\n- [a](a.md) hook A\n- [z](z.md) hook Z\n";
+        let sparse = "- [a](a.md) hook A\n";
 
-    #[test]
-    fn a_sparser_index_cannot_drop_entries() {
-        let rich = b"# Memory index\n\n- [a](a.md) hook A\n- [z](z.md) hook Z\n";
-        let sparse = b"- [a](a.md) hook A\n";
-        let (merged, added) = merge_memory_index(rich, sparse);
-        let text = String::from_utf8(merged).unwrap();
-        assert!(text.contains("[z](z.md)"));
-        assert!(text.contains("# Memory index"));
-        assert_eq!(added, 0);
+        assert_eq!(merge3(None, rich, sparse), (rich.to_string(), 0));
     }
 
     #[test]
@@ -457,30 +394,6 @@ mod tests {
             String::from_utf8(pruned).unwrap(),
             "# Index\n- [a](a.md) kept\n- [web](https://x.y/z.md) kept\n"
         );
-    }
-
-    #[test]
-    fn incoming_wins_per_entry_and_new_entries_are_counted() {
-        let dest = b"- [a](a.md) OLD\n";
-        let incoming = b"- [a](a.md) NEW\n- [b](b.md) added\n";
-        let (merged, added) = merge_memory_index(dest, incoming);
-        let text = String::from_utf8(merged).unwrap();
-        assert!(text.contains("NEW") && !text.contains("OLD"));
-        assert_eq!(added, 1);
-    }
-
-    #[test]
-    fn two_entries_naming_the_same_file_both_survive_an_incoming_merge() {
-        let dest = "- [q](b.md) plain\n- [y](b.md \"t\") titled\n";
-        let incoming = "- [q](b.md) plain\n- [c](c.md) c\n";
-
-        let (merged, added) = merge_memory_index(dest.as_bytes(), incoming.as_bytes());
-
-        assert_eq!(
-            String::from_utf8(merged).unwrap(),
-            "- [q](b.md) plain\n- [y](b.md \"t\") titled\n- [c](c.md) c\n"
-        );
-        assert_eq!(added, 1);
     }
 
     #[test]

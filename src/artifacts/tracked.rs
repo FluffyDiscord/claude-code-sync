@@ -7,6 +7,8 @@ pub type TrackedPaths = BTreeSet<String>;
 
 pub type SyncedHashes = BTreeMap<String, String>;
 
+pub type SyncedIndexes = BTreeMap<String, String>;
+
 const TRACKED_FILE_NAME: &str = ".claude-code-sync-tracked.json";
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -15,6 +17,8 @@ struct TrackedRecord {
     repos: BTreeMap<String, TrackedPaths>,
     #[serde(default)]
     synced_hashes: BTreeMap<String, SyncedHashes>,
+    #[serde(default)]
+    synced_indexes: BTreeMap<String, SyncedIndexes>,
 }
 
 pub fn record_path(claude_dir: &Path) -> PathBuf {
@@ -22,10 +26,34 @@ pub fn record_path(claude_dir: &Path) -> PathBuf {
 }
 
 fn read_record(claude_dir: &Path) -> TrackedRecord {
-    let Ok(text) = std::fs::read_to_string(record_path(claude_dir)) else {
+    let path = record_path(claude_dir);
+    let Ok(bytes) = std::fs::read(&path) else {
         return TrackedRecord::default();
     };
-    serde_json::from_str(&text).unwrap_or_default()
+    match serde_json::from_slice(&bytes) {
+        Ok(record) => record,
+        Err(parse_error) => {
+            set_aside_corrupt_record(&path, &parse_error);
+            TrackedRecord::default()
+        }
+    }
+}
+
+fn set_aside_corrupt_record(path: &Path, parse_error: &serde_json::Error) {
+    let stamp = crate::datetime::unix_milliseconds(time::OffsetDateTime::now_utc());
+    let corrupt_path = path.with_file_name(format!("{TRACKED_FILE_NAME}.corrupt-{stamp}"));
+    match std::fs::rename(path, &corrupt_path) {
+        Ok(()) => log::warn!(
+            "{} is unreadable ({parse_error}). Moved it to {}; every synced file counts as \
+             changed on both sides until the next sync records it again.",
+            path.display(),
+            corrupt_path.display()
+        ),
+        Err(rename_error) => log::warn!(
+            "{} is unreadable ({parse_error}) and could not be moved aside: {rename_error}",
+            path.display()
+        ),
+    }
 }
 
 fn repo_key(repo_root: &Path) -> String {
@@ -44,7 +72,8 @@ pub fn forget(claude_dir: &Path, repo_root: &Path) -> Result<()> {
     let key = repo_key(repo_root);
     let forgot_paths = record.repos.remove(&key).is_some();
     let forgot_hashes = record.synced_hashes.remove(&key).is_some();
-    if !forgot_paths && !forgot_hashes {
+    let forgot_indexes = record.synced_indexes.remove(&key).is_some();
+    if !forgot_paths && !forgot_hashes && !forgot_indexes {
         return Ok(());
     }
     write_record(claude_dir, &record)
@@ -63,9 +92,23 @@ pub fn load_synced_hashes(claude_dir: &Path, repo_root: &Path) -> SyncedHashes {
         .unwrap_or_default()
 }
 
-pub fn save_synced_hashes(claude_dir: &Path, repo_root: &Path, hashes: SyncedHashes) -> Result<()> {
+pub fn load_synced_indexes(claude_dir: &Path, repo_root: &Path) -> SyncedIndexes {
+    read_record(claude_dir)
+        .synced_indexes
+        .remove(&repo_key(repo_root))
+        .unwrap_or_default()
+}
+
+pub fn save_synced_state(
+    claude_dir: &Path,
+    repo_root: &Path,
+    hashes: SyncedHashes,
+    indexes: SyncedIndexes,
+) -> Result<()> {
     let mut record = read_record(claude_dir);
-    record.synced_hashes.insert(repo_key(repo_root), hashes);
+    let key = repo_key(repo_root);
+    record.synced_hashes.insert(key.clone(), hashes);
+    record.synced_indexes.insert(key, indexes);
     write_record(claude_dir, &record)
 }
 
@@ -77,7 +120,12 @@ fn write_record(claude_dir: &Path, record: &TrackedRecord) -> Result<()> {
     let path = record_path(claude_dir);
     std::fs::create_dir_all(claude_dir)?;
     let text = serde_json::to_string_pretty(record)?;
-    std::fs::write(&path, text).with_context(|| format!("Failed to write {}", path.display()))?;
+    let temporary = tempfile::NamedTempFile::new_in(claude_dir)?;
+    std::fs::write(temporary.path(), text)
+        .with_context(|| format!("Failed to write {}", temporary.path().display()))?;
+    temporary
+        .persist(&path)
+        .with_context(|| format!("Failed to write {}", path.display()))?;
     Ok(())
 }
 
@@ -96,10 +144,18 @@ mod tests {
     }
 
     #[test]
-    fn a_corrupt_record_tracks_nothing_instead_of_failing() {
+    fn a_corrupt_record_tracks_nothing_and_is_set_aside() {
         let claude = tempfile::tempdir().unwrap();
         std::fs::write(record_path(claude.path()), "{ not json").unwrap();
+
         assert!(load(claude.path(), Path::new("/repo")).is_empty());
+
+        assert!(!record_path(claude.path()).exists());
+        let set_aside: Vec<String> = std::fs::read_dir(claude.path())
+            .unwrap()
+            .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+            .collect();
+        assert_eq!(set_aside, ["{ not json"]);
     }
 
     #[test]

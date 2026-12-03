@@ -652,6 +652,8 @@ fn a_pull_does_not_widen_a_private_local_file() {
     write(&machine_b.path().join("plans/plan.md"), "from B\n");
     let private = machine_b.path().join("plans/plan.md");
     fs::set_permissions(&private, fs::Permissions::from_mode(0o600)).unwrap();
+    push_artifacts(machine_b.path(), repo.path(), &all_on_filter()).unwrap();
+    record_synced_hashes(machine_b.path(), repo.path(), &all_on_filter()).unwrap();
 
     push_artifacts(machine_a.path(), repo.path(), &all_on_filter()).unwrap();
     let plan = plan_pull(machine_b.path(), repo.path(), &all_on_filter()).unwrap();
