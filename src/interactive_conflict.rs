@@ -250,10 +250,18 @@ fn record_choice(conflict: &mut Conflict, action: ResolutionAction, result: &mut
     }
 }
 
+pub fn describe_conflict_copy(copy_path: &Path) -> String {
+    let config_dir = crate::config::ConfigManager::config_dir().ok();
+    let relative = config_dir
+        .as_deref()
+        .and_then(|config_dir| copy_path.strip_prefix(config_dir).ok())
+        .unwrap_or(copy_path);
+    relative.to_string_lossy().to_string()
+}
+
 pub fn apply_resolutions(
     result: &ResolutionResult,
     remote_sessions: &[ConversationSession],
-    claude_dir: &Path,
     _remote_projects_dir: &Path,
 ) -> Result<Vec<(PathBuf, PathBuf)>> {
     let mut renames = Vec::new();
@@ -280,13 +288,10 @@ pub fn apply_resolutions(
     for conflict in &result.keep_both {
         let saved_copy = save_new_remote_copy(conflict, remote_sessions)?;
         if let Some(renamed_path) = saved_copy {
-            let relative_renamed = renamed_path
-                .strip_prefix(claude_dir)
-                .unwrap_or(&renamed_path);
             println!(
                 "  {} Saved remote as: {}",
                 "✓".cyan(),
-                relative_renamed.display()
+                describe_conflict_copy(&renamed_path)
             );
 
             renames.push((conflict.remote_file.clone(), renamed_path));

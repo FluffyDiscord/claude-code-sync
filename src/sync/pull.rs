@@ -507,7 +507,6 @@ pub(crate) fn pull_history_confirmed_by(
                     let renames = crate::interactive_conflict::apply_resolutions(
                         &resolution_result,
                         &remote_sessions,
-                        &claude_dir,
                         &remote_projects_dir,
                     )?;
 
@@ -530,13 +529,11 @@ pub(crate) fn pull_history_confirmed_by(
                             &remote_sessions,
                         )?;
                         if let Some(renamed_path) = saved_copy {
-                            let relative_renamed = renamed_path
-                                .strip_prefix(&claude_dir)
-                                .unwrap_or(&renamed_path);
                             println!(
                                 "  {} remote version saved as: {}",
                                 "→".yellow(),
-                                relative_renamed.display().to_string().cyan()
+                                crate::interactive_conflict::describe_conflict_copy(&renamed_path)
+                                    .cyan()
                             );
 
                             renames.push((conflict.remote_file.clone(), renamed_path));
@@ -559,11 +556,8 @@ pub(crate) fn pull_history_confirmed_by(
             );
 
             for (original_path, renamed_path) in &renames {
-                let relative_path = renamed_path
-                    .strip_prefix(&claude_dir)
-                    .unwrap_or(renamed_path)
-                    .to_string_lossy()
-                    .to_string();
+                let relative_path =
+                    crate::interactive_conflict::describe_conflict_copy(renamed_path);
 
                 if let Some(session) = remote_sessions
                     .iter()

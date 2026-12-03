@@ -1142,3 +1142,38 @@ fn pull_sets_an_unreadable_history_aside_instead_of_overwriting_it() {
     assert_eq!(set_aside, vec![unreadable_history.to_string()]);
     assert_eq!(history.len(), 1);
 }
+
+#[test]
+#[serial_test::serial]
+fn undo_removes_a_keep_both_copy_saved_in_a_config_dir_outside_home() {
+    let local = transcript("s1", &["l1"]);
+    let remote = transcript("s1", &["r1", "r2"]);
+    let fixture = pull_fixture(common::every_project_filter(), &remote, &local);
+    let claude = fixture.root.path().join("claude");
+    std::env::set_var("HOME", &claude);
+    common::make_unmergeable_behind_the_summary_cache(
+        &claude.join("projects"),
+        &fixture.local_file,
+    );
+    let copies_dir = fixture.config_dir().join("conflicts/-work-alpha");
+
+    fixture.pull().unwrap();
+
+    let copies = conflict_copies(&copies_dir);
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    let copy_name = copies[0].file_name().unwrap().to_string_lossy().to_string();
+    let history = OperationHistory::load().unwrap();
+    let recorded: Vec<String> = history
+        .get_last_operation_by_type(OperationType::Pull)
+        .unwrap()
+        .affected_conversations
+        .iter()
+        .filter(|summary| summary.operation == SyncOperation::Conflict)
+        .map(|summary| summary.project_path.clone())
+        .collect();
+    assert_eq!(recorded, vec![format!("conflicts/-work-alpha/{copy_name}")]);
+
+    undo_pull(None, None).unwrap();
+
+    assert!(conflict_copies(&copies_dir).is_empty());
+}
