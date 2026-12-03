@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
@@ -10,6 +11,35 @@ const SYNC_ATTRIBUTE_RULES: &[&str] = &[
     "*.jsonl merge=union",
     "MEMORY.md merge=union",
 ];
+
+const TRANSCRIPT_PATHSPEC: &str = "*.jsonl";
+const WHOLE_REPOSITORY_PATHSPEC: &str = ".";
+
+pub fn renormalized_pathspec(committed: &str, staged: &str) -> Option<&'static str> {
+    if committed == staged {
+        return None;
+    }
+    let committed_lines: HashSet<&str> = committed.lines().collect();
+    let staged_lines: HashSet<&str> = staged.lines().collect();
+    let changed_lines: Vec<&&str> = committed_lines
+        .symmetric_difference(&staged_lines)
+        .collect();
+    let some_line_changed = !changed_lines.is_empty();
+    let only_transcript_rules_changed = some_line_changed
+        && changed_lines
+            .iter()
+            .all(|line| names_only_transcripts(line));
+    if only_transcript_rules_changed {
+        return Some(TRANSCRIPT_PATHSPEC);
+    }
+    Some(WHOLE_REPOSITORY_PATHSPEC)
+}
+
+fn names_only_transcripts(line: &str) -> bool {
+    line.split_whitespace()
+        .next()
+        .is_some_and(super::lfs::matches_transcripts)
+}
 
 pub fn ensure_sync_attributes(repo_path: &Path) -> Result<bool> {
     let path = repo_path.join(".gitattributes");

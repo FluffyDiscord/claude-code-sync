@@ -79,13 +79,25 @@ fn has_lines_the_repo_copy_lacks(
     Ok(!local_only.is_empty())
 }
 
+fn load_repo_copy(dest_path: &Path) -> Result<Vec<crate::parser::TranscriptLine>> {
+    crate::parser::ConversationSession::from_file(dest_path)?.load_entries()
+}
+
 pub fn push_session(session: &crate::parser::ConversationSession, dest_path: &Path) -> Result<()> {
     if !dest_path.exists() {
         return session.copy_to(dest_path);
     }
+    let repo_lines = match load_repo_copy(dest_path) {
+        Ok(lines) => lines,
+        Err(error) => {
+            log::warn!(
+                "Replacing the unreadable repository copy {} with the local transcript: {error:#}",
+                dest_path.display()
+            );
+            return session.copy_to(dest_path);
+        }
+    };
     let local_lines = session.load_entries()?;
-    let repo_copy = crate::parser::ConversationSession::from_file(dest_path)?;
-    let repo_lines = repo_copy.load_entries()?;
     let repo_only = crate::merge::lines_to_append(&local_lines, &repo_lines)?;
     if repo_only.is_empty() {
         return session.copy_to(dest_path);
@@ -408,7 +420,7 @@ pub fn push_history_with_confirmation(
             .context("Failed to set up Git LFS")?;
     }
 
-    let attributes_changed = git::attributes::ensure_sync_attributes(&state.sync_repo_path)?;
+    git::attributes::ensure_sync_attributes(&state.sync_repo_path)?;
 
     fs::create_dir_all(&projects_dir)?;
     let moved = crate::project_map::move_into_mapped_ids(&filter, &projects_dir)?;
@@ -463,9 +475,7 @@ pub fn push_history_with_confirmation(
 
     crate::progress::while_spinning(format!("{} changes...", "Staging".cyan()), || {
         repo.stage_all()?;
-        if attributes_changed {
-            repo.stage_renormalized()?;
-        }
+        repo.stage_renormalized()?;
         anyhow::Ok(())
     })?;
 

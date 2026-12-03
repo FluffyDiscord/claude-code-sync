@@ -191,7 +191,8 @@ impl ConversationSession {
         let path = &self.file_path;
         let file =
             File::open(path).with_context(|| format!("Failed to open file: {}", path.display()))?;
-        collect_lines(BufReader::new(file), path)
+        let (lines, _) = collect_lines(BufReader::new(file.take(self.summarized_bytes)), path)?;
+        Ok(lines)
     }
 
     pub fn copy_to<P: AsRef<Path>>(&self, path: P) -> Result<()> {
@@ -353,7 +354,12 @@ where
             continue;
         }
 
-        let entry: ConversationEntry = serde_json::from_str(&line).with_context(|| {
+        let parsed: serde_json::Result<ConversationEntry> = serde_json::from_str(&line);
+        let is_half_written_last_line = parsed.is_err() && !line.ends_with('\n');
+        if is_half_written_last_line {
+            break;
+        }
+        let entry = parsed.with_context(|| {
             format!(
                 "Failed to parse JSON at line {} in {}",
                 line_num,
@@ -388,14 +394,14 @@ fn write_entries_with<L: JsonLine>(
         .with_context(|| format!("Failed to create directory: {}", parent.display()))?;
 
     for _ in 0..MAX_WRITE_ATTEMPTS {
-        let mut content = read_if_present(path)?;
-        let held_len = content.len();
-        let held_lines = collect_lines(&content[..], path)?;
+        let held = read_if_present(path)?;
+        let (held_lines, parsed_len) = collect_lines(&held[..], path)?;
         let appended = crate::merge::lines_to_append(&held_lines, entries)?;
         if appended.is_empty() {
             return Ok(());
         }
 
+        let mut content = held[..parsed_len].to_vec();
         let ends_mid_line = content.last().is_some_and(|byte| *byte != b'\n');
         if ends_mid_line {
             content.push(b'\n');
@@ -416,7 +422,7 @@ fn write_entries_with<L: JsonLine>(
 
         before_replace();
         let current = read_if_present(path)?;
-        if current[..] == content[..held_len] {
+        if current == held {
             staged
                 .persist(path)
                 .with_context(|| format!("Failed to replace {}", path.display()))?;
@@ -438,16 +444,17 @@ fn read_if_present(path: &Path) -> Result<Vec<u8>> {
     }
 }
 
-fn collect_lines<R: BufRead>(reader: R, path: &Path) -> Result<Vec<TranscriptLine>> {
+fn collect_lines<R: BufRead>(reader: R, path: &Path) -> Result<(Vec<TranscriptLine>, usize)> {
     let mut lines = Vec::new();
-    for_each_entry_in(reader, path, |entry, raw| {
+    let parsed_bytes = for_each_entry_in(reader, path, |entry, raw| {
         lines.push(TranscriptLine {
             entry,
             raw: raw.to_string(),
         });
         Ok(())
     })?;
-    Ok(lines)
+    let parsed_len = usize::try_from(parsed_bytes)?;
+    Ok((lines, parsed_len))
 }
 
 #[cfg(test)]
@@ -659,6 +666,25 @@ mod tests {
     }
 
     #[test]
+    fn a_half_written_last_line_is_skipped_when_reading_and_dropped_when_appending() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let path = temp_dir.path().join("half-written.jsonl");
+        let half_written = r#"{"type":"assistant","uuid":"2","time"#;
+        std::fs::write(&path, format!("{}{half_written}", user_line("1"))).unwrap();
+
+        let session = ConversationSession::from_file(&path).unwrap();
+        assert_eq!(session.message_count(), 1);
+        assert_eq!(session.load_entries().unwrap().len(), 1);
+
+        write_entries_to_file(&path, &lines_of(&user_line("3"))).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{}{}", user_line("1"), user_line("3"))
+        );
+    }
+
+    #[test]
     fn test_session_id_from_filename() {
         use std::fs::File;
         use std::io::Write;
@@ -810,7 +836,9 @@ mod tests {
     }
 
     fn lines_of(text: &str) -> Vec<TranscriptLine> {
-        collect_lines(text.as_bytes(), Path::new("test.jsonl")).unwrap()
+        collect_lines(text.as_bytes(), Path::new("test.jsonl"))
+            .unwrap()
+            .0
     }
 
     fn append_to(path: &Path, line: &str) {
