@@ -172,8 +172,10 @@ Claude Code keeps each conversation as a `.jsonl` file under `~/.claude/projects
 
 | Situation | What happens |
 |---|---|
-| Session only exists on one side | Copied to the other side |
+| Session only exists on one side | Copied to the other side. If Claude Code creates it here during the pull, the remote messages are appended to it instead |
+| Your copy already has every message of the repo's | Left as it is; no conflict |
 | Same session changed on both machines | Your copy's lines stay exactly as written; messages only the other machine has are appended |
+| Your copy ends in a line Claude Code is still writing | Left untouched and handled as a failed merge; the next sync merges it |
 | Merge fails (damaged file) in a terminal | You see why and pick `local`, `remote`, `both (remote saved as a copy)` or `details` |
 | Merge fails with no terminal | Local copy stays; the remote one is saved as `<config dir>/conflicts/<project>/<session>-conflict-<YYYYMMDD-HHMMSS>.jsonl` |
 
@@ -263,6 +265,7 @@ A pull refuses these paths even when the repo holds them. Every push also keeps 
 - `pull --interactive` confirms each overwrite and each deletion.
 - A file you edit while the pull runs keeps your version.
 - A push leaves a repo copy alone when only the other machine changed it since the last sync. The next pull brings it here.
+- A push that replaces a repo version this machine never pulled saves it first as `<config dir>/conflicts/<repo path>.from-repo-<YYYYMMDD-HHMMSS>` (for example `conflicts/artifacts/settings/settings.json.from-repo-…`), with a warning. `MEMORY.md` and prompt history merge instead.
 - `history.jsonl` is never overwritten: push and pull both merge the union of lines, so prompt history only grows.
 
 ### Memory indexes
@@ -418,6 +421,10 @@ claude-code-sync push --branch backup --exclude-attachments
 
 **A failed push to the remote fails the command.** The commit stays in the local sync repo, and the next `push` or `sync` sends it, even with no new changes.
 
+- A session Claude Code is writing right now is pushed up to its last complete line. The next push takes the rest.
+- A repo transcript that can't be read, such as an LFS pointer, is replaced by your local copy, with a warning.
+- A repo transcript ending in a half-written line loses that fragment when the push adds to it, with a warning.
+
 ### `pull`
 
 Fetches the remote and merges it into `~/.claude`. See [How a pull merges](#how-a-pull-merges) and [Conflict policy](#conflict-policy).
@@ -513,7 +520,7 @@ claude-code-sync config --purge-after-sync true
 
 - A transcript's age is its last message, not the file date: a conversation pulled today is still as old as it was.
 - A transcript with no readable timestamp is never purged.
-- A session goes only when the sync repo's last commit holds every entry of its local transcripts, subagent transcripts included. Anything not pushed yet stays until a push commits it.
+- A session goes only when the sync repo's last commit holds every file of it on this machine: every entry of its transcripts, subagent transcripts included, and an identical copy of every other file. Anything not pushed yet stays until a push commits it.
 - Each removal takes the session's `subagents/` and `tool-results/` folders and any superseded or orphaned copies with it.
 - `purge` commits the removal on its own and doesn't push it; the next `push` or `sync` sends it. With `purge_after_sync`, the removal lands in the push commit.
 - Git history keeps the purged files until you rewrite it.
@@ -564,10 +571,10 @@ claude-code-sync undo push
 
 | Subcommand | Effect |
 |---|---|
-| `pull` | Takes the newest pull that has a snapshot (a pull that wrote nothing has none). Restores every file it changed or deleted and removes the files it created: transcripts, `-conflict-` copies and artifacts |
+| `pull` | Takes the newest pull that has a snapshot (a pull that wrote nothing has none). From a transcript or prompt history it merged into, removes only the lines the pull added. Restores every other file it changed or deleted and removes the files it created: transcripts, `-conflict-` copies and artifacts |
 | `push` | Moves the sync repo back to the commit before the push (`git reset --soft`); the pushed files stay staged |
 
-> A file you've edited or recreated since the pull stays as it is, with a message. A pull that fails halfway is undone the same way.
+> Lines written to a transcript since the pull stay. Any other file you've edited or recreated since the pull stays as it is, with a message, even when the edit lands while the undo runs. A pull that fails halfway is undone the same way.
 
 - `--preview` shows what would be restored, deleted and kept, then stops.
 - A successful undo deletes its snapshot and updates the history. A failed one keeps both, so you can run it again.
@@ -703,7 +710,9 @@ prompt_history = false
 | `[sync_artifacts]` | all `false` | [Artifact categories](#artifact-sync) |
 | `[project_map]` | empty | `id = "/absolute/path"` |
 
-Include and exclude patterns see the path below `~/.claude/projects`, like `-home-user-work-app/<session>.jsonl`. An absolute path never matches. A mapped project matches by this machine's folder name on push and pull alike.
+Include and exclude patterns see the path below `~/.claude/projects`, like `-home-user-work-app/<session>.jsonl`. A mapped project matches by this machine's folder name on push and pull alike.
+
+An absolute pattern under `~/.claude/projects` is read as the path below it; without a `*` it matches as a prefix. **Any other absolute or `~` pattern stops every command that reads the config**, with an error naming the pattern. Rewrite it with `config --include-projects` / `--exclude-projects`, or in the file.
 
 `max_file_size_bytes` has no flag. Set it in MB under `config --interactive`, or edit the file.
 
@@ -719,7 +728,7 @@ claude-code-sync config --lfs-patterns "*.png,*.pdf"
 
 The next push runs `git lfs install --local` in the sync repo and writes the patterns to `.gitattributes`. Install `git-lfs` first (`brew install git-lfs`, `apt install git-lfs`, or [git-lfs.com](https://git-lfs.com) on Windows).
 
-`lfs_patterns` starts empty. Transcripts and prompt history never go to LFS, so appends from two machines merge line by line: a pattern ending in `.jsonl` is skipped with a warning, and the next pull or push removes an older `*.jsonl filter=lfs` rule from `.gitattributes`.
+`lfs_patterns` starts empty. Transcripts and prompt history never go to LFS, so appends from two machines merge line by line: a pattern ending in `.jsonl` is skipped with a warning, and the next pull or push removes an older `*.jsonl filter=lfs` rule from `.gitattributes`. When only such rules changed, that commit re-reads the transcripts alone, not the whole repo.
 
 ### Files and directories
 
@@ -739,7 +748,7 @@ It holds:
 | `repo/` | Default clone location |
 | `operation-history.json` | Last 20 pulls and 20 pushes |
 | `snapshots/` | Undo snapshots |
-| `conflicts/` | Remote copies of transcripts that wouldn't merge |
+| `conflicts/` | Remote copies of transcripts that wouldn't merge, and repo versions a push replaced, saved under their repo path |
 | `latest-conflict-report.json` | Last conflict report |
 | `claude-code-sync.log` | One startup line per run |
 | `session-summaries.json` | Transcript summary cache |

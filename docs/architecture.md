@@ -70,7 +70,7 @@ flowchart TD
 5. Plan the artifact changes.
 6. With `--interactive` in a terminal, ask `Pull?`. Answering no runs `git reset --keep` back to the commit noted in step 3 and stops: `~/.claude` stays untouched, no snapshot is saved, and `sync` skips its push.
 7. Snapshot what the pull will touch, if anything (see [Undo](#undo-snapshots-and-history)), and save it to disk. A failed save stops the pull before anything is written.
-8. Smart-merge every paired transcript whose content differs, then copy remote transcripts that don't exist locally. The copy never replaces an existing local file.
+8. Smart-merge every paired transcript that lacks a line of its repo copy (see [Transcript smart merge](#transcript-smart-merge)), then create remote transcripts that don't exist locally. Each is copied to a temp file and renamed into place only while no file exists there. When Claude Code created the file during the pull, the repo lines it lacks are appended to it instead, and it isn't counted as created, so `undo pull` leaves it alone.
 9. Apply the artifact plan, then record the synced hashes.
 10. Add the hash of every file the pull wrote or created to the snapshot, append the operation to the history and prune old snapshots. Steps 8–9 run as one write phase: when it fails, step 10 still runs before the error is returned, so `undo pull` reverts what was written. The history entry points at the snapshot even when updating the snapshot fails.
 
@@ -86,14 +86,16 @@ The branch is `--branch`, else the repo's current branch, else `main`. The remot
 6. With `enable_lfs`, run `git lfs install --local` and add the LFS lines.
 7. Write the managed `.gitattributes` rules.
 8. Move repo folders stored under an encoded path into their mapped id.
-9. Copy each transcript that has entries the repo copy lacks, compared by `uuid`, or by exact JSON for entries without one. When the repo copy also has entries the local one lacks, only the local-only lines are appended to it.
+9. Copy each transcript that has entries the repo copy lacks, compared by `uuid`, or by exact JSON for entries without one. When the repo copy also has entries the local one lacks, only the local-only lines are appended to it. A repo copy ending in a half-written line has that fragment dropped first, with a warning. A repo copy that can't be parsed, such as an LFS pointer, is replaced by the local copy with a warning.
 10. Push the artifacts, record the synced hashes and rewrite the managed `.gitignore` block.
-11. Stage everything (`git add -A`, with `--sparse` on a sparse checkout) and commit. When step 7 changed `.gitattributes`, `git add --renormalize .` runs too, so a transcript leaving LFS is committed as its real content. The default commit message is `Sync <n> sessions at <UTC time>`. Then record the operation with the commit before it.
+11. Stage everything (`git add -A`, with `--sparse` on a sparse checkout) and commit. When the staged `.gitattributes` differs from the last commit's, `git add --renormalize` runs too, so a transcript leaving LFS is committed as its real content. It covers only `*.jsonl` files when every changed line is a rule for a `.jsonl` pattern, else the whole repo. The default commit message is `Sync <n> sessions at <UTC time>`. Then record the operation with the commit before it.
 12. With a remote and `--push-remote` on (the default), run `git push origin <branch>` when the branch has commits `origin` lacks. That includes commits left by an earlier failed push, so it runs even when step 11 had nothing to commit.
 
 A failed `git push` makes `push` and `sync` exit with an error after the summary. The local commit and its history entry stay.
 
 A transcript with no `cwd` can't get a project name under `use_project_name_only`; push skips it and counts it as `Skipped (no cwd)`.
+
+Reading a local transcript stops at the length discovery measured. A last line with no newline that doesn't parse is skipped, so a session Claude Code is still writing doesn't stop the push; the next push takes the finished line.
 
 ## Sync repo layout
 
@@ -133,7 +135,7 @@ MEMORY.md merge=union
 - `merge=union` makes git keep both sides' lines when two machines append to the same transcript, so transcripts rarely reach the conflict resolver.
 - With `enable_lfs`, each `lfs_patterns` entry adds `<pattern> filter=lfs diff=lfs merge=lfs -text`. When both lines match a path, the later line in the file wins for `merge`.
 - Transcripts and prompt history stay out of LFS. A pattern ending in `.jsonl` is skipped with a warning, and writing the managed rules removes any `filter=lfs` line whose pattern ends in `.jsonl`.
-- Adding the rules to an existing repo also runs `git add --renormalize .`, so CRLF files are stored with LF in the same commit.
+- Adding the rules to an existing repo also renormalizes, as in push step 11, so CRLF files are stored with LF in the same commit.
 
 ### Managed `.gitignore`
 
@@ -240,14 +242,15 @@ Push and every other staging call refuse to run while `MERGE_HEAD` exists.
 
 ### Transcript smart merge
 
-Pull treats every paired transcript whose content hash differs as a conflict and merges it into the local file:
+Pull treats a paired transcript as a conflict when its content differs and the local file lacks a line of the repo copy. Lines match by `uuid`, or by exact JSON when they have none. A local file that already holds every repo line, in any order, is left as it is: no conflict, no snapshot. A pair whose lines can't be compared counts as a conflict. Each conflict is merged into the local file:
 
 - Every local line stays as written, byte for byte, in its order.
-- Remote entries the local file lacks are appended in remote order. Entries match by `uuid`, or by exact JSON when they have none. A uuid the local file already holds keeps the local line.
+- Remote entries the local file lacks are appended in remote order. A uuid the local file already holds keeps the local line.
 - The write re-reads the local file and appends only what it still lacks, through a temp file renamed over the transcript, which keeps the file's permissions. When the file changed between that read and the rename, the write starts over; after 5 attempts it fails.
+- A local file ending in a half-written line (no newline, doesn't parse) is still being written. The write waits 100 ms and re-reads, within the same 5 attempts. If the line is still unfinished, the file is left untouched and the merge fails with a message that the next sync merges it.
 - The repo copy changes on the next push.
 
-The merge fails only when a transcript can't be read. Failed transcripts go to a fallback:
+The merge fails when a transcript can't be read, or when the write gives up as above. Failed transcripts go to a fallback:
 
 - In a terminal, a per-conversation menu shows why the merge failed and offers `local`, `remote`, `both (remote saved as a copy)` and `details`. `details` prints both copies' message counts, last update and hash, then asks again. A final `Apply?` confirms the choices; answering no stops the pull with an error.
 - Without a terminal, every failed transcript gets `both`.
@@ -303,7 +306,7 @@ A new category is a `CategoryId` variant, a `REGISTRY` row and an `ArtifactToggl
 
 ### Push and pull of a file
 
-Push writes the repo copy when its bytes differ, unless the local file still matches the synced hash and the repo copy doesn't: then another machine changed it, the repo copy stays, and the next pull takes it. Pull compares three versions: the local file, the repo file, and the hash both agreed on at the last sync. The comparison happens in machine form, with path tokens rendered.
+Push writes the repo copy when its bytes differ, unless the local file still matches the synced hash and the repo copy doesn't: then another machine changed it, the repo copy stays, and the next pull takes it. Before push overwrites a repo copy this machine never agreed to (no synced hash, or the repo copy changed since it), it saves the repo version, with path tokens rendered, to `<config dir>/conflicts/<repo path>.from-repo-<UTC yyyymmdd-HHMMSS>` and warns. `MEMORY.md` and `history.jsonl` merge instead and get no copy. Pull compares three versions: the local file, the repo file, and the hash both agreed on at the last sync. The comparison happens in machine form, with path tokens rendered.
 
 | Since the last synced hash | Pull plan |
 |---|---|
@@ -413,7 +416,9 @@ Planning:
 3. A session's age is the latest `timestamp` in any copy, not the file mtime.
 4. Any copy that's unreadable or has no timestamp keeps the whole session.
 5. Each copy takes its sidecars: the `<session>/` dir and any `<session>.*` sibling.
-6. A session that aged out stays when any of its local `.jsonl` files, subagent transcripts included, holds an entry the sync repo's `HEAD` lacks. Entries match by `uuid`, or by exact JSON without one, against the committed file at the same path inside a project folder. The plan counts these as not yet synced.
+6. A session that aged out goes only when every local file in it, sidecars included, is in the sync repo's `HEAD` at the same path inside a project folder. A `.jsonl` file must have every entry there, matched by `uuid`, or by exact JSON without one. Any other file must match byte for byte. A file or folder that can't be read keeps the session. The plan counts kept sessions as not yet synced.
+
+The check reads each committed file once. A file the working tree holds unchanged is read from disk; the rest come from one `git cat-file --batch` run, with lazy fetching off. In a partial clone, blobs missing locally are fetched first in one `git fetch` from the promisor remote. A failed fetch logs a warning, and the sessions it would have checked stay.
 
 Running it:
 
@@ -437,7 +442,7 @@ A pull snapshots only when it has transcript conflicts, transcripts to copy in o
 - `MEMORY.md` files beside deleted memory files
 - the tracked record
 
-It also lists `deleted_files`: the transcripts, keep-both copies and artifact files the pull creates, and the tracked record when the pull creates it. `written_hashes` holds the SHA-256 of every snapshotted and created file as the pull left it. `absent_after_operation` lists the snapshotted files the pull left missing.
+It also lists `deleted_files`: the transcripts, keep-both copies and artifact files the pull creates, and the tracked record when the pull creates it. `written_hashes` holds the SHA-256 of every snapshotted and created file as the pull left it. `absent_after_operation` lists the snapshotted files the pull left missing. `lines_added_by_pull` lists, per snapshotted `.jsonl` file, the lines the pull added that its repo copy holds, identified by `uuid`, else by the raw line.
 
 The snapshot is written to disk after `Pull?` and before the first write, so a pull cancelled at `Pull?` leaves none. At the end of the pull, even one that failed partway, it's rewritten with the hashes.
 
@@ -451,10 +456,12 @@ After every pull and push, a snapshot is deleted once it's past the 5 newest of 
 
 1. Find the newest pull in the history that has a snapshot, and load it. Pulls that wrote nothing have none and are passed over.
 2. Check that every path in `deleted_files` and the snapshotted files resolves inside the home directory or `<config dir>/conflicts`. One outside → stop before touching anything.
-3. Delete each of the `deleted_files` and write back each snapshotted file, skipping any file that changed since the pull: its hash differs from `written_hashes`, or it's in `absent_after_operation` and exists again. Those are kept with a warning.
-4. Drop that history entry and delete the snapshot file.
+3. Delete each of the `deleted_files`, skipping any that changed since the pull.
+4. From each snapshotted `.jsonl` file that still exists, a transcript or `history.jsonl`, remove only the lines in `lines_added_by_pull`. Lines written since the pull stay. The result goes through a temp file and a rename; when the file changed between the read and the rename, it starts over, and after 5 attempts the undo fails.
+5. Write back every other snapshotted file, skipping any that changed since the pull: its hash differs from `written_hashes`, or it's in `absent_after_operation` and exists again. Each is staged in a temp file and checked again right before the rename. A file the pull left missing is only created if nothing has appeared there. Skipped files are kept with a warning.
+6. Drop that history entry and delete the snapshot file.
 
-`--preview` lists the files step 3 will delete, restore and keep.
+`--preview` lists the files steps 3–5 will delete, restore and keep.
 
 `undo push`:
 
@@ -535,7 +542,7 @@ The config dir is:
 | `state.json` | The sync repos: v2 is `{version, active_repo, repos: {name: {sync_repo_path, has_remote, is_cloned_repo, remote_url, description}}}`. A v1 single-repo file is read too. The repo selector, `config --export`, and `remote set` or `remote remove` on `origin` rewrite it as v2. Its presence means "initialized". |
 | `operation-history.json` | Up to 20 pulls and 20 pushes. |
 | `snapshots/` | Undo snapshots. |
-| `conflicts/` | Keep-both transcript copies, as `conflicts/<project>/<session>-conflict-<time>.jsonl`. |
+| `conflicts/` | Keep-both transcript copies, as `conflicts/<project>/<session>-conflict-<time>.jsonl`, and repo versions of artifacts a push replaced, as `conflicts/<repo path>.from-repo-<time>`. |
 | `latest-conflict-report.json` | The last transcript conflict report. |
 | `session-summaries.json` | The transcript summary cache. |
 | `claude-code-sync.log` | The log file, rotated to `.log.old` past 10 MB. |
