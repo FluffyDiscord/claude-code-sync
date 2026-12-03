@@ -284,7 +284,11 @@ mod tests {
     fn test_restore_keeps_a_transcript_line_appended_right_before_its_write() {
         let temp_dir = tempdir().unwrap();
         let transcript = create_test_file(temp_dir.path(), "s.jsonl", "{\"uuid\":\"a\"}\n");
+        let remote = create_test_file(temp_dir.path(), "remote.jsonl", "{\"uuid\":\"pulled\"}\n");
         let mut snapshot = Snapshot::create(OperationType::Pull, vec![&transcript], None).unwrap();
+        snapshot
+            .record_remote_transcript(&transcript, &remote)
+            .unwrap();
         fs::write(&transcript, "{\"uuid\":\"a\"}\n{\"uuid\":\"pulled\"}\n").unwrap();
         snapshot.record_pull_result(Vec::<String>::new()).unwrap();
 
