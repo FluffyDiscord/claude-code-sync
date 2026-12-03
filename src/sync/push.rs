@@ -84,18 +84,44 @@ fn load_repo_copy(dest_path: &Path) -> Result<Vec<crate::parser::TranscriptLine>
 }
 
 pub fn push_session(session: &crate::parser::ConversationSession, dest_path: &Path) -> Result<()> {
+    let pushed = write_into_repo_copy(session, dest_path);
+    match pushed {
+        Err(error) if error.is::<crate::parser::TranscriptBusy>() => Ok(()),
+        other => other,
+    }
+}
+
+fn merge_into_unreadable_repo_copy(
+    session: &crate::parser::ConversationSession,
+    dest_path: &Path,
+    error: &anyhow::Error,
+) -> Result<()> {
+    let is_lfs_pointer = crate::parser::is_git_lfs_pointer(dest_path)?;
+    if is_lfs_pointer {
+        log::warn!(
+            "Skipped {}: the sync repository holds a Git LFS pointer for it; run `git lfs pull` there",
+            dest_path.display()
+        );
+        return Ok(());
+    }
+    log::warn!(
+        "Kept every line of {} and added the local lines it lacks; some of its lines failed to parse: {error:#}",
+        dest_path.display()
+    );
+    let local_lines = session.load_entries()?;
+    crate::parser::append_missing_lines_keeping_every_line(dest_path, &local_lines)
+}
+
+fn write_into_repo_copy(
+    session: &crate::parser::ConversationSession,
+    dest_path: &Path,
+) -> Result<()> {
     if !dest_path.exists() {
         return session.copy_to(dest_path);
     }
     let repo_lines = match load_repo_copy(dest_path) {
         Ok(lines) => lines,
-        Err(error) => {
-            log::warn!(
-                "Replacing the unreadable repository copy {} with the local transcript: {error:#}",
-                dest_path.display()
-            );
-            return session.copy_to(dest_path);
-        }
+        Err(error) => return merge_into_unreadable_repo_copy(session, dest_path, &error),
     };
     let local_lines = session.load_entries()?;
     let repo_only = crate::merge::lines_to_append(&local_lines, &repo_lines)?;

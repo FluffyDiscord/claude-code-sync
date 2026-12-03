@@ -472,14 +472,7 @@ fn write_entries_with<L: JsonLine>(
             content.push(b'\n');
         }
 
-        let mut staged = tempfile::NamedTempFile::new_in(parent)
-            .with_context(|| format!("Failed to create a temp file in {}", parent.display()))?;
-        staged
-            .write_all(&content)
-            .with_context(|| format!("Failed to write a temp file for {}", path.display()))?;
-        if let Ok(existing) = std::fs::metadata(path) {
-            std::fs::set_permissions(staged.path(), existing.permissions())?;
-        }
+        let staged = stage_replacement(path, &content)?;
 
         before_replace();
         let current = read_if_present(path)?;
@@ -500,6 +493,93 @@ fn write_entries_with<L: JsonLine>(
     };
     log::warn!("{busy}");
     Err(busy.into())
+}
+
+const GIT_LFS_POINTER_START: &[u8] = b"version https://git-lfs";
+
+pub fn is_git_lfs_pointer(path: &Path) -> Result<bool> {
+    let file =
+        File::open(path).with_context(|| format!("Failed to open file: {}", path.display()))?;
+    let mut start = Vec::with_capacity(GIT_LFS_POINTER_START.len());
+    file.take(GIT_LFS_POINTER_START.len() as u64)
+        .read_to_end(&mut start)
+        .with_context(|| format!("Failed to read {}", path.display()))?;
+    Ok(start == GIT_LFS_POINTER_START)
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum LineIdentity {
+    Uuid(String),
+    RawText(Vec<u8>),
+}
+
+fn identity_of_raw_line(line: &[u8]) -> LineIdentity {
+    let uuid = serde_json::from_slice::<Value>(line)
+        .ok()
+        .and_then(|value| value.get("uuid")?.as_str().map(str::to_string));
+    match uuid {
+        Some(uuid) => LineIdentity::Uuid(uuid),
+        None => LineIdentity::RawText(line.to_vec()),
+    }
+}
+
+fn identity_of_entry<L: JsonLine>(line: &L) -> Result<LineIdentity> {
+    match &line.entry().uuid {
+        Some(uuid) => Ok(LineIdentity::Uuid(uuid.clone())),
+        None => Ok(LineIdentity::RawText(line.json_line()?.as_bytes().to_vec())),
+    }
+}
+
+pub fn append_missing_lines_keeping_every_line<L: JsonLine>(
+    path: &Path,
+    entries: &[L],
+) -> Result<()> {
+    let mut content = read_if_present(path)?;
+    let mut held: HashSet<LineIdentity> = content
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.trim_ascii().is_empty())
+        .map(identity_of_raw_line)
+        .collect();
+
+    let mut appended = Vec::new();
+    for entry in entries {
+        let is_new = held.insert(identity_of_entry(entry)?);
+        if is_new {
+            appended.push(entry);
+        }
+    }
+    if appended.is_empty() {
+        return Ok(());
+    }
+
+    let ends_mid_line = content.last().is_some_and(|byte| *byte != b'\n');
+    if ends_mid_line {
+        content.push(b'\n');
+    }
+    for line in appended {
+        content.extend_from_slice(line.json_line()?.as_bytes());
+        content.push(b'\n');
+    }
+    stage_replacement(path, &content)?
+        .persist(path)
+        .with_context(|| format!("Failed to replace {}", path.display()))?;
+    Ok(())
+}
+
+fn stage_replacement(path: &Path, content: &[u8]) -> Result<tempfile::NamedTempFile> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut staged = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("Failed to create a temp file in {}", parent.display()))?;
+    staged
+        .write_all(content)
+        .with_context(|| format!("Failed to write a temp file for {}", path.display()))?;
+    if let Ok(existing) = std::fs::metadata(path) {
+        std::fs::set_permissions(staged.path(), existing.permissions())?;
+    }
+    Ok(staged)
 }
 
 fn read_if_present(path: &Path) -> Result<Vec<u8>> {
