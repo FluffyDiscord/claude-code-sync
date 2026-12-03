@@ -305,7 +305,7 @@ fn test_undo_pull_removes_the_remote_copy_saved_beside_a_conflict() {
 
 #[test]
 #[serial]
-fn test_undo_pull_keeps_a_merged_transcript_continued_after_the_pull() {
+fn test_undo_pull_removes_only_the_pulled_lines_of_a_transcript_continued_after_the_pull() {
     let _restore = EnvRestore::capture();
     let repo = TempDir::new().unwrap();
     init_git_repo(repo.path());
@@ -320,21 +320,16 @@ fn test_undo_pull_keeps_a_merged_transcript_continued_after_the_pull() {
         merged, LOCAL_TRANSCRIPT,
         "the pull merges the remote version in"
     );
-    let continued = format!("{merged}{}", LOCAL_TRANSCRIPT.replace("u2", "u3"));
+    let continuation = LOCAL_TRANSCRIPT.replace("u2", "u3");
+    let continued = format!("{merged}{continuation}");
     fs::write(&local, &continued).unwrap();
-    let preview = claude_code_sync::undo::preview_undo_pull(None).unwrap();
-    assert_eq!(
-        preview.files_changed_since_pull,
-        vec![local.to_string_lossy().to_string()],
-        "the preview lists the transcript undo will keep"
-    );
 
     let undo = claude_code_sync::undo::undo_pull(None, Some(&machine.home));
 
     assert_eq!(
         fs::read_to_string(&local).unwrap(),
-        continued,
-        "a merged transcript continued after the pull survives undo; undo returned {undo:?}"
+        format!("{LOCAL_TRANSCRIPT}{continuation}"),
+        "undo removes only the pulled line and keeps the line written after the pull; undo returned {undo:?}"
     );
     assert!(undo.is_ok(), "undo pull failed: {undo:?}");
 }
