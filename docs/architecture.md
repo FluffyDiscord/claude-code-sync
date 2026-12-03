@@ -86,7 +86,7 @@ The branch is `--branch`, else the repo's current branch, else `main`. The remot
 6. With `enable_lfs`, run `git lfs install --local` and add the LFS lines.
 7. Write the managed `.gitattributes` rules.
 8. Move repo folders stored under an encoded path into their mapped id.
-9. Copy each transcript that has entries the repo copy lacks, compared by `uuid`, or by exact JSON for entries without one. When the repo copy also has entries the local one lacks, only the local-only lines are appended to it. A repo copy ending in a half-written line has that fragment dropped first, with a warning. A repo copy that can't be parsed, such as an LFS pointer, is replaced by the local copy with a warning.
+9. Copy each transcript that has entries the repo copy lacks, compared by `uuid`, or by exact JSON for entries without one. When the repo copy also has entries the local one lacks, only the local-only lines are appended to it. A repo copy ending in a half-written line has that fragment dropped first, with a warning. A repo copy with lines the parser rejects keeps every raw line, and local lines whose `uuid` (read from the plain JSON) or exact text it lacks are appended, with a warning. A repo copy that is a Git LFS pointer is skipped with a warning. A repo copy that keeps changing while push writes it is skipped too; the push still succeeds.
 10. Push the artifacts, record the synced hashes and rewrite the managed `.gitignore` block.
 11. Stage everything (`git add -A`, with `--sparse` on a sparse checkout) and commit. When the staged `.gitattributes` differs from the last commit's, `git add --renormalize` runs too, so a transcript leaving LFS is committed as its real content. It covers only `*.jsonl` files when every changed line is a rule for a `.jsonl` pattern, else the whole repo. The default commit message is `Sync <n> sessions at <UTC time>`. Then record the operation with the commit before it.
 12. With a remote and `--push-remote` on (the default), run `git push origin <branch>` when the branch has commits `origin` lacks. That includes commits left by an earlier failed push, so it runs even when step 11 had nothing to commit.
@@ -247,10 +247,10 @@ Pull treats a paired transcript as a conflict when its content differs and the l
 - Every local line stays as written, byte for byte, in its order.
 - Remote entries the local file lacks are appended in remote order. A uuid the local file already holds keeps the local line.
 - The write re-reads the local file and appends only what it still lacks, through a temp file renamed over the transcript, which keeps the file's permissions. When the file changed between that read and the rename, the write starts over; after 5 attempts it fails.
-- A local file ending in a half-written line (no newline, doesn't parse) is still being written. The write waits 100 ms and re-reads, within the same 5 attempts. If the line is still unfinished, the file is left untouched and the merge fails with a message that the next sync merges it.
+- A local file ending in a half-written line (no newline, doesn't parse) is still being written. The write waits 100 ms and re-reads, within the same 5 attempts. If the line is still unfinished, or the file keeps changing, the file is left untouched and deferred: the pull prints that the next sync merges it, with no prompt and no conflict copy.
 - The repo copy changes on the next push.
 
-The merge fails when a transcript can't be read, or when the write gives up as above. Failed transcripts go to a fallback:
+The merge fails when a transcript can't be read. Failed transcripts go to a fallback:
 
 - In a terminal, a per-conversation menu shows why the merge failed and offers `local`, `remote`, `both (remote saved as a copy)` and `details`. `details` prints both copies' message counts, last update and hash, then asks again. A final `Apply?` confirms the choices; answering no stops the pull with an error.
 - Without a terminal, every failed transcript gets `both`.

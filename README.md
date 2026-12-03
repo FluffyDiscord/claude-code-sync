@@ -175,7 +175,7 @@ Claude Code keeps each conversation as a `.jsonl` file under `~/.claude/projects
 | Session only exists on one side | Copied to the other side. If Claude Code creates it here during the pull, the remote messages are appended to it instead |
 | Your copy already has every message of the repo's | Left as it is; no conflict |
 | Same session changed on both machines | Your copy's lines stay exactly as written; messages only the other machine has are appended |
-| Your copy ends in a line Claude Code is still writing | Left untouched and handled as a failed merge; the next sync merges it |
+| Your copy ends in a line Claude Code is still writing | Left untouched with no prompt and no copy; the next sync merges it |
 | Merge fails (damaged file) in a terminal | You see why and pick `local`, `remote`, `both (remote saved as a copy)` or `details` |
 | Merge fails with no terminal | Local copy stays; the remote one is saved as `<config dir>/conflicts/<project>/<session>-conflict-<YYYYMMDD-HHMMSS>.jsonl` |
 
@@ -422,7 +422,7 @@ claude-code-sync push --branch backup --exclude-attachments
 **A failed push to the remote fails the command.** The commit stays in the local sync repo, and the next `push` or `sync` sends it, even with no new changes.
 
 - A session Claude Code is writing right now is pushed up to its last complete line. The next push takes the rest.
-- A repo transcript that can't be read, such as an LFS pointer, is replaced by your local copy, with a warning.
+- A repo transcript with lines this tool can't parse keeps every line; your messages it lacks are appended, with a warning. A Git LFS pointer is left as it is, with a warning.
 - A repo transcript ending in a half-written line loses that fragment when the push adds to it, with a warning.
 
 ### `pull`
