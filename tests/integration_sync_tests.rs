@@ -1107,6 +1107,64 @@ fn pull_merges_into_a_local_transcript_over_the_size_limit() {
     );
 }
 
+fn last_pull_snapshot() -> Option<PathBuf> {
+    OperationHistory::load()
+        .unwrap()
+        .get_last_operation_by_type(OperationType::Pull)
+        .and_then(|record| record.snapshot_path.clone())
+}
+
+fn reordered_lines(text: &str, order: &[usize]) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    order
+        .iter()
+        .map(|index| format!("{}\n", lines[*index]))
+        .collect()
+}
+
+#[test]
+#[serial_test::serial]
+fn pull_settles_a_transcript_that_holds_the_same_lines_as_the_repo() {
+    let remote_in_other_order = transcript("s1", &["1", "2", "a", "b"]);
+    let held_in_other_order = reordered_lines(&remote_in_other_order, &[0, 1, 3, 2]);
+    let held_once = transcript("s1", &["1", "2", "a"]);
+    let remote_with_duplicate = reordered_lines(&held_once, &[0, 1, 2, 2]);
+    let cases = [
+        ("other order", remote_in_other_order, held_in_other_order),
+        ("repo duplicate", remote_with_duplicate, held_once),
+    ];
+
+    for (name, remote, local) in cases {
+        let fixture = pull_fixture(common::every_project_filter(), &remote, &local);
+
+        fixture.pull().unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&fixture.local_file).unwrap(),
+            local,
+            "{name}"
+        );
+        assert_eq!(last_pull_snapshot(), None, "{name}: nothing to snapshot");
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn pull_skips_a_local_transcript_over_the_size_limit_that_holds_every_repo_line() {
+    let local = transcript("s1", &["1", "2", "3", "4", "5"]);
+    let remote = transcript("s1", &["1", "2", "3"]);
+    let filter = claude_code_sync::filter::FilterConfig {
+        max_file_size_bytes: (remote.len() + 10) as u64,
+        ..common::every_project_filter()
+    };
+    let fixture = pull_fixture(filter, &remote, &local);
+
+    fixture.pull().unwrap();
+
+    assert_eq!(fs::read_to_string(&fixture.local_file).unwrap(), local);
+    assert_eq!(last_pull_snapshot(), None);
+}
+
 #[test]
 #[serial_test::serial]
 fn pull_writes_nothing_when_it_cannot_save_the_snapshot_first() {

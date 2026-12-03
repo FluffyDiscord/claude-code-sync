@@ -2,7 +2,8 @@ use anyhow::{anyhow, Context, Result};
 use colored::Colorize;
 use indicatif::ProgressIterator;
 use inquire::Confirm;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -219,6 +220,71 @@ fn read_undiscovered_locals<'a>(
         .collect()
 }
 
+fn merge_into_appeared_transcript(
+    remote: &ConversationSession,
+    destination: &Path,
+) -> Option<SyncOperation> {
+    let remote_lines = match remote.load_entries() {
+        Ok(lines) => lines,
+        Err(error) => {
+            log::warn!("Kept {} as it is: {error:#}", destination.display());
+            return None;
+        }
+    };
+    let merged = crate::parser::write_entries_to_file(destination, &remote_lines);
+    if let Err(error) = merged {
+        log::warn!(
+            "Kept {} as it is; it appeared during the pull and failed to merge the remote copy: {error:#}",
+            destination.display()
+        );
+        return None;
+    }
+    Some(SyncOperation::Modified)
+}
+
+fn create_transcript(
+    remote: &ConversationSession,
+    destination: &Path,
+) -> Result<Option<SyncOperation>> {
+    let parent = destination
+        .parent()
+        .with_context(|| format!("No parent directory for {}", destination.display()))?;
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("Failed to create directory: {}", parent.display()))?;
+
+    let mut source = std::fs::File::open(&remote.file_path)
+        .with_context(|| format!("Failed to open file: {}", remote.file_path.display()))?;
+    let permissions = source
+        .metadata()
+        .with_context(|| {
+            format!(
+                "Failed to read permissions for {}",
+                remote.file_path.display()
+            )
+        })?
+        .permissions();
+    let mut staged = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("Failed to create a temp file in {}", parent.display()))?;
+    std::io::copy(&mut source, &mut staged).with_context(|| {
+        format!(
+            "Failed to copy {} to {}",
+            remote.file_path.display(),
+            destination.display()
+        )
+    })?;
+    std::fs::set_permissions(staged.path(), permissions)?;
+
+    match staged.persist_noclobber(destination) {
+        Ok(_) => Ok(Some(SyncOperation::Added)),
+        Err(error) if error.error.kind() == ErrorKind::AlreadyExists => {
+            Ok(merge_into_appeared_transcript(remote, destination))
+        }
+        Err(error) => {
+            Err(error.error).with_context(|| format!("Failed to create {}", destination.display()))
+        }
+    }
+}
+
 pub fn pull_history(
     fetch_remote: bool,
     branch: Option<&str>,
@@ -338,9 +404,9 @@ pub(crate) fn pull_history_confirmed_by(
         crate::artifacts::engine::plan_pull(&claude_home_dir()?, &state.sync_repo_path, &filter)?;
     artifact_plan.can_ask = interactive_conflict::is_interactive();
 
-    let transcripts_to_create: Vec<&PathBuf> = remote_destinations
+    let transcripts_to_create: HashSet<&Path> = remote_destinations
         .iter()
-        .map(|(_, destination)| destination)
+        .map(|(_, destination)| destination.as_path())
         .filter(|destination| !destination.exists())
         .collect();
 
@@ -631,25 +697,27 @@ pub(crate) fn pull_history_confirmed_by(
                 .map(|p| p.to_path_buf())
                 .unwrap_or_else(|_| remote_relative.to_path_buf());
 
-            let operation = if let Some(local) = local_by_path.get(dest_path.as_path()) {
-                if local.content_hash() == remote_session.content_hash() {
-                    unchanged_count += 1;
-                    SyncOperation::Unchanged
-                } else {
-                    modified_count += 1;
-                    SyncOperation::Modified
+            let operation = if local_by_path.contains_key(dest_path.as_path()) {
+                unchanged_count += 1;
+                SyncOperation::Unchanged
+            } else if transcripts_to_create.contains(dest_path.as_path()) {
+                let created = create_transcript(remote_session, &dest_path)?;
+                if created != Some(SyncOperation::Added) {
+                    let appeared_path = dest_path.to_string_lossy();
+                    created_paths.retain(|path| *path != appeared_path);
                 }
-            } else if dest_path.exists() {
-                continue;
-            } else {
-                added_count += 1;
-                SyncOperation::Added
-            };
-
-            if operation != SyncOperation::Unchanged {
-                remote_session.copy_to(&dest_path)?;
+                let Some(operation) = created else {
+                    continue;
+                };
+                match operation {
+                    SyncOperation::Added => added_count += 1,
+                    _ => modified_count += 1,
+                }
                 merged_count += 1;
-            }
+                operation
+            } else {
+                continue;
+            };
 
             let relative_path_str = relative_path_for_tracking.to_string_lossy().to_string();
             match ConversationSummary::new(
@@ -897,6 +965,83 @@ mod tests {
             Some(snapshot_path.clone())
         );
         assert!(snapshot_path.exists());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_transcript_created_locally_during_the_pull_keeps_its_lines() {
+        let root = tempfile::TempDir::new().unwrap();
+        let directory_env_vars = [
+            "HOME",
+            "CLAUDE_CODE_SYNC_CLAUDE_DIR",
+            "CLAUDE_CODE_SYNC_CONFIG_DIR",
+        ];
+        let saved_env: Vec<(&str, Option<String>)> = directory_env_vars
+            .iter()
+            .map(|name| (*name, std::env::var(name).ok()))
+            .collect();
+        let claude = root.path().join("claude");
+        let config = root.path().join("cfg");
+        std::env::set_var("HOME", root.path());
+        std::env::set_var("CLAUDE_CODE_SYNC_CLAUDE_DIR", &claude);
+        std::env::set_var("CLAUDE_CODE_SYNC_CONFIG_DIR", &config);
+
+        let transcript = "projects/-work-alpha/s1.jsonl";
+        let remote_line = "{\"type\":\"user\",\"uuid\":\"r1\",\"sessionId\":\"s1\"}\n";
+        let local_line = "{\"type\":\"user\",\"uuid\":\"l1\",\"sessionId\":\"s1\"}\n";
+        let repo_path = root.path().join("repo");
+        let repo = GitRepo::init(&repo_path).unwrap();
+        let remote_file = repo_path.join(transcript);
+        std::fs::create_dir_all(remote_file.parent().unwrap()).unwrap();
+        std::fs::write(&remote_file, remote_line).unwrap();
+        repo.stage_all().unwrap();
+        repo.commit("remote transcript").unwrap();
+
+        std::fs::create_dir_all(config.join("claude-code-sync")).unwrap();
+        let state = SyncState {
+            sync_repo_path: repo_path.clone(),
+            has_remote: false,
+            is_cloned_repo: false,
+        };
+        std::fs::write(
+            config.join("claude-code-sync/state.json"),
+            serde_json::to_string_pretty(&state).unwrap(),
+        )
+        .unwrap();
+        let filter = FilterConfig {
+            mapped_projects_only: false,
+            ..Default::default()
+        };
+        std::fs::write(
+            config.join("claude-code-sync/config.toml"),
+            toml::to_string_pretty(&filter).unwrap(),
+        )
+        .unwrap();
+
+        let local_transcript = claude.join(transcript);
+        let create_locally = || -> Result<bool> {
+            std::fs::create_dir_all(local_transcript.parent().unwrap())?;
+            std::fs::write(&local_transcript, local_line)?;
+            Ok(true)
+        };
+
+        let pulled = pull_history_confirmed_by(
+            false,
+            None,
+            false,
+            crate::VerbosityLevel::Quiet,
+            Some(&create_locally),
+        );
+
+        let local_after = std::fs::read_to_string(&local_transcript).unwrap();
+        for (name, value) in saved_env {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+        pulled.unwrap();
+        assert_eq!(local_after, format!("{local_line}{remote_line}"));
     }
 
     #[test]
