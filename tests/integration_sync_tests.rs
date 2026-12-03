@@ -1116,15 +1116,18 @@ fn undo_removes_a_keep_both_copy_saved_in_a_config_dir_outside_home() {
     assert_eq!(copies.len(), 1, "{copies:?}");
     let copy_name = copies[0].file_name().unwrap().to_string_lossy().to_string();
     let history = OperationHistory::load().unwrap();
-    let recorded: Vec<String> = history
+    let recorded: Vec<PathBuf> = history
         .get_last_operation_by_type(OperationType::Pull)
         .unwrap()
         .affected_conversations
         .iter()
         .filter(|summary| summary.operation == SyncOperation::Conflict)
-        .map(|summary| summary.project_path.clone())
+        .map(|summary| PathBuf::from(&summary.project_path))
         .collect();
-    assert_eq!(recorded, vec![format!("conflicts/-work-alpha/{copy_name}")]);
+    assert_eq!(
+        recorded,
+        vec![Path::new("conflicts/-work-alpha").join(copy_name)]
+    );
 
     undo_pull(None, None).unwrap();
 
@@ -1197,6 +1200,9 @@ fn a_second_run_stops_while_another_run_holds_the_lock() {
         &["init", "--local", sync_repo.to_str().unwrap()],
     );
     assert!(initialized.status.success(), "{initialized:?}");
+    let every_project =
+        run_built_binary(home.path(), &["config", "--mapped-projects-only", "false"]);
+    assert!(every_project.status.success(), "{every_project:?}");
     let lock_path = home
         .path()
         .join("config/claude-code-sync/claude-code-sync.lock");
