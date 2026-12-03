@@ -11,8 +11,10 @@ fn self_update_outside_a_terminal_changes_nothing_without_yes() {
     let installed = install_dir.path().join(built.file_name().unwrap());
     fs::copy(built, &installed).unwrap();
     let original = fs::read(&installed).unwrap();
+    let config_dir = TempDir::new().unwrap();
 
     let output = Command::new(&installed)
+        .env("CLAUDE_CODE_SYNC_CONFIG_DIR", config_dir.path())
         .args(["self-update", "--to", "v0.0.1"])
         .stdin(Stdio::null())
         .output()
