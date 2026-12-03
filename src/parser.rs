@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
@@ -201,21 +201,33 @@ impl ConversationSession {
             return Ok(());
         }
 
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("Failed to create directory: {}", parent.display()))?;
-        }
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create directory: {}", parent.display()))?;
 
-        std::fs::copy(&self.file_path, path).with_context(|| {
+        let source = File::open(&self.file_path)
+            .with_context(|| format!("Failed to open file: {}", self.file_path.display()))?;
+        let permissions = std::fs::metadata(path)
+            .or_else(|_| source.metadata())
+            .with_context(|| format!("Failed to read permissions for {}", path.display()))?
+            .permissions();
+
+        let mut staged = tempfile::NamedTempFile::new_in(parent)
+            .with_context(|| format!("Failed to create a temp file in {}", parent.display()))?;
+        std::io::copy(&mut source.take(self.summarized_bytes), &mut staged).with_context(|| {
             format!(
                 "Failed to copy {} to {}",
                 self.file_path.display(),
                 path.display()
             )
         })?;
-
-        trim_to_summarized_length(path, self.summarized_bytes)
-            .with_context(|| format!("Failed to finish copying to {}", path.display()))?;
+        std::fs::set_permissions(staged.path(), permissions)?;
+        staged
+            .persist(path)
+            .with_context(|| format!("Failed to replace {}", path.display()))?;
 
         Ok(())
     }
@@ -248,46 +260,6 @@ fn is_same_file(source: &Path, destination: &Path) -> bool {
         return false;
     };
     source == destination
-}
-
-fn trim_to_summarized_length(path: &Path, summarized_bytes: u64) -> Result<()> {
-    let copied_bytes = std::fs::metadata(path)?.len();
-    if copied_bytes <= summarized_bytes {
-        return Ok(());
-    }
-
-    let permissions = std::fs::metadata(path)?.permissions();
-    if permissions.readonly() {
-        allow_writing(path, permissions)?;
-    }
-
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(path)?
-        .set_len(summarized_bytes)?;
-
-    Ok(())
-}
-
-#[cfg(unix)]
-fn allow_writing(path: &Path, permissions: std::fs::Permissions) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
-    let mut permissions = permissions;
-    permissions.set_mode(permissions.mode() | 0o200);
-    std::fs::set_permissions(path, permissions)?;
-
-    Ok(())
-}
-
-#[cfg(not(unix))]
-#[allow(clippy::permissions_set_readonly_false)]
-fn allow_writing(path: &Path, permissions: std::fs::Permissions) -> Result<()> {
-    let mut permissions = permissions;
-    permissions.set_readonly(false);
-    std::fs::set_permissions(path, permissions)?;
-
-    Ok(())
 }
 
 struct ContentHasher {
@@ -543,6 +515,53 @@ mod tests {
         session.copy_to(&session_path).unwrap();
 
         assert_eq!(std::fs::read(&session_path).unwrap(), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copying_over_a_transcript_swaps_in_a_whole_new_file_with_the_old_permissions() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().unwrap();
+        let remote_path = temp_dir.path().join("remote").join("s1.jsonl");
+        std::fs::create_dir_all(remote_path.parent().unwrap()).unwrap();
+        let remote = r#"{"type":"user","uuid":"r","timestamp":"2025-01-01T00:00:00Z"}"#;
+        std::fs::write(&remote_path, format!("{remote}\n")).unwrap();
+        std::fs::set_permissions(&remote_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let local_path = temp_dir.path().join("local").join("s1.jsonl");
+        std::fs::create_dir_all(local_path.parent().unwrap()).unwrap();
+        let local = r#"{"type":"user","uuid":"l","timestamp":"2025-01-01T00:00:00Z"}"#;
+        std::fs::write(&local_path, format!("{local}\n")).unwrap();
+        std::fs::set_permissions(&local_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let reader_of_the_old_file = temp_dir.path().join("open-handle.jsonl");
+        std::fs::hard_link(&local_path, &reader_of_the_old_file).unwrap();
+        let old_inode = std::fs::metadata(&local_path).unwrap().ino();
+
+        let session = ConversationSession::from_file(&remote_path).unwrap();
+        session.copy_to(&local_path).unwrap();
+
+        let replaced = std::fs::metadata(&local_path).unwrap();
+        assert_ne!(
+            replaced.ino(),
+            old_inode,
+            "the copy is renamed into place, not written into the live file"
+        );
+        assert_eq!(replaced.permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::read_to_string(&local_path).unwrap(),
+            format!("{remote}\n")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&reader_of_the_old_file).unwrap(),
+            format!("{local}\n")
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(local_path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(leftovers, vec![std::ffi::OsString::from("s1.jsonl")]);
     }
 
     #[test]
