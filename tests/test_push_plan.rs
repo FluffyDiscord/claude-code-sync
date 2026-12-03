@@ -381,22 +381,96 @@ fn a_half_written_last_line_in_the_repo_copy_is_dropped_by_the_push() {
 
 #[test]
 #[serial]
-fn an_unreadable_repo_copy_is_replaced_by_the_local_transcript() {
+fn a_git_lfs_pointer_in_the_repo_is_left_as_it_is() {
     let _env = ConfigEnv::new();
     let pushed = PushedParent::new();
-    fs::write(
-        &pushed.repo_parent,
-        "version https://git-lfs.github.com/spec/v1\noid sha256:0000\nsize 42\n",
-    )
-    .unwrap();
+    let pointer = "version https://git-lfs.github.com/spec/v1\noid sha256:0000\nsize 42\n";
+    fs::write(&pushed.repo_parent, pointer).unwrap();
     append_parent_line(&pushed.local_parent, "local-3", "2025-01-02T00:00:00Z");
 
     pushed.push();
 
+    assert_eq!(fs::read_to_string(&pushed.repo_parent).unwrap(), pointer);
+}
+
+#[test]
+#[serial]
+fn a_repo_copy_with_a_line_the_parser_rejects_keeps_every_line_and_gains_the_local_ones() {
+    let _env = ConfigEnv::new();
+    let pushed = PushedParent::new();
+    let original = fs::read_to_string(&pushed.repo_parent).unwrap();
+    let rejected = r#"{"uuid":"other-machine","note":"a line without a type"}"#;
+    let repo_line = append_parent_line(&pushed.repo_parent, "repo-3", "2025-01-02T00:00:00Z");
+    let mut repo_copy = fs::OpenOptions::new()
+        .append(true)
+        .open(&pushed.repo_parent)
+        .unwrap();
+    writeln!(repo_copy, "{rejected}").unwrap();
+    drop(repo_copy);
+    let repo_before = format!("{original}{repo_line}{rejected}\n");
+    append_parent_line(&pushed.local_parent, "repo-3", "2025-01-02T00:00:00Z");
+    let local_line = append_parent_line(&pushed.local_parent, "local-3", "2025-01-03T00:00:00Z");
+
+    pushed.push();
+    pushed.push();
+
     assert_eq!(
         fs::read_to_string(&pushed.repo_parent).unwrap(),
-        fs::read_to_string(&pushed.local_parent).unwrap()
+        format!("{repo_before}{local_line}")
     );
+}
+
+struct StopOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[test]
+#[serial]
+fn a_repo_copy_that_keeps_changing_is_skipped_without_failing_the_push() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let _env = ConfigEnv::new();
+    let pushed = PushedParent::new();
+    let original = fs::read_to_string(&pushed.repo_parent).unwrap();
+    append_parent_line(&pushed.local_parent, "local-3", "2025-01-02T00:00:00Z");
+    let filter = common::every_project_filter();
+    let sessions = discover_sessions(pushed.claude.path(), &filter).unwrap();
+    let local_parent = sessions
+        .iter()
+        .find(|session| session.file_path == pushed.local_parent)
+        .unwrap();
+    let stop = AtomicBool::new(false);
+    let swaps = AtomicUsize::new(0);
+
+    let pushed_session = std::thread::scope(|scope| {
+        let _stop_writers = StopOnDrop(&stop);
+        for writer in 0..2 {
+            let staging = pushed.repo.path().join(format!("staging-{writer}.jsonl"));
+            let (stop, swaps, original) = (&stop, &swaps, &original);
+            let repo_parent = &pushed.repo_parent;
+            scope.spawn(move || {
+                let _stop_test = StopOnDrop(stop);
+                while !stop.load(Ordering::Relaxed) {
+                    let swap = swaps.fetch_add(1, Ordering::Relaxed);
+                    let live_line = format!(
+                        r#"{{"type":"user","sessionId":"{PARENT_SESSION_ID}","uuid":"live-{swap:012}"}}"#
+                    );
+                    fs::write(&staging, format!("{original}{live_line}\n")).unwrap();
+                    fs::rename(&staging, repo_parent).unwrap();
+                }
+            });
+        }
+        while swaps.load(Ordering::Relaxed) < 10 && !stop.load(Ordering::Relaxed) {
+            std::thread::yield_now();
+        }
+        push_session(local_parent, &pushed.repo_parent)
+    });
+
+    pushed_session.unwrap();
 }
 
 #[test]
