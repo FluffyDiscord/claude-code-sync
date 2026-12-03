@@ -374,7 +374,27 @@ impl GitRepo {
     }
 
     pub fn stage_renormalized(&self) -> Result<()> {
-        self.run_git_ok(&["-c", "core.safecrlf=false", "add", "--renormalize", "."])
+        let committed = self
+            .run_git(&["show", "HEAD:.gitattributes"])
+            .unwrap_or_default();
+        let staged = self
+            .run_git(&["show", ":.gitattributes"])
+            .unwrap_or_default();
+        let Some(pathspec) = attributes::renormalized_pathspec(&committed, &staged) else {
+            return Ok(());
+        };
+        let tracked = self.run_git(&["ls-files", "--", pathspec])?;
+        if tracked.is_empty() {
+            return Ok(());
+        }
+        self.run_git_ok(&[
+            "-c",
+            "core.safecrlf=false",
+            "add",
+            "--renormalize",
+            "--",
+            pathspec,
+        ])
     }
 
     pub fn commit(&self, message: &str) -> Result<()> {

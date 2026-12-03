@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::borrow::Cow;
@@ -191,7 +191,8 @@ impl ConversationSession {
         let path = &self.file_path;
         let file =
             File::open(path).with_context(|| format!("Failed to open file: {}", path.display()))?;
-        collect_lines(BufReader::new(file), path)
+        let (lines, _) = collect_lines(BufReader::new(file.take(self.summarized_bytes)), path)?;
+        Ok(lines)
     }
 
     pub fn copy_to<P: AsRef<Path>>(&self, path: P) -> Result<()> {
@@ -353,7 +354,12 @@ where
             continue;
         }
 
-        let entry: ConversationEntry = serde_json::from_str(&line).with_context(|| {
+        let parsed: serde_json::Result<ConversationEntry> = serde_json::from_str(&line);
+        let is_half_written_last_line = parsed.is_err() && !line.ends_with('\n');
+        if is_half_written_last_line {
+            break;
+        }
+        let entry = parsed.with_context(|| {
             format!(
                 "Failed to parse JSON at line {} in {}",
                 line_num,
@@ -370,14 +376,57 @@ where
 }
 
 const MAX_WRITE_ATTEMPTS: usize = 5;
+const WAIT_FOR_LINE_BEING_WRITTEN: std::time::Duration = std::time::Duration::from_millis(100);
+
+#[derive(Debug)]
+pub struct TranscriptBusy {
+    pub path: PathBuf,
+    pub ends_in_line_being_written: bool,
+}
+
+impl std::fmt::Display for TranscriptBusy {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let reason = if self.ends_in_line_being_written {
+            "ends in a line still being written"
+        } else {
+            "kept changing while it was being merged"
+        };
+        write!(
+            formatter,
+            "{} {reason}, so it was left as it is; the next sync merges it",
+            self.path.display()
+        )
+    }
+}
+
+impl std::error::Error for TranscriptBusy {}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HalfWrittenLastLine {
+    WaitForIt,
+    Drop,
+}
 
 pub fn write_entries_to_file<P: AsRef<Path>, L: JsonLine>(path: P, entries: &[L]) -> Result<()> {
-    write_entries_with(path.as_ref(), entries, || {})
+    write_entries_with(
+        path.as_ref(),
+        entries,
+        HalfWrittenLastLine::WaitForIt,
+        || {},
+    )
+}
+
+pub fn write_entries_dropping_half_written_line<P: AsRef<Path>, L: JsonLine>(
+    path: P,
+    entries: &[L],
+) -> Result<()> {
+    write_entries_with(path.as_ref(), entries, HalfWrittenLastLine::Drop, || {})
 }
 
 fn write_entries_with<L: JsonLine>(
     path: &Path,
     entries: &[L],
+    half_written_last_line: HalfWrittenLastLine,
     mut before_replace: impl FnMut(),
 ) -> Result<()> {
     let parent = path
@@ -387,12 +436,30 @@ fn write_entries_with<L: JsonLine>(
     std::fs::create_dir_all(parent)
         .with_context(|| format!("Failed to create directory: {}", parent.display()))?;
 
+    let mut ends_in_line_being_written = false;
     for _ in 0..MAX_WRITE_ATTEMPTS {
         let mut content = read_if_present(path)?;
         let held_len = content.len();
-        let held_lines = collect_lines(&content[..], path)?;
+        let (held_lines, parsed_len) = collect_lines(&content[..], path)?;
+        ends_in_line_being_written = content[parsed_len..]
+            .iter()
+            .any(|byte| !byte.is_ascii_whitespace());
+        let waits_for_the_line =
+            ends_in_line_being_written && half_written_last_line == HalfWrittenLastLine::WaitForIt;
+        if waits_for_the_line {
+            std::thread::sleep(WAIT_FOR_LINE_BEING_WRITTEN);
+            continue;
+        }
+        let dropped = if ends_in_line_being_written {
+            log::warn!("Dropping the half-written last line of {}", path.display());
+            content.split_off(parsed_len)
+        } else {
+            Vec::new()
+        };
+        let kept_len = content.len();
         let appended = crate::merge::lines_to_append(&held_lines, entries)?;
-        if appended.is_empty() {
+        let nothing_to_write = appended.is_empty() && dropped.is_empty();
+        if nothing_to_write {
             return Ok(());
         }
 
@@ -416,7 +483,10 @@ fn write_entries_with<L: JsonLine>(
 
         before_replace();
         let current = read_if_present(path)?;
-        if current[..] == content[..held_len] {
+        let is_unchanged = current.len() == held_len
+            && current[..kept_len] == content[..kept_len]
+            && current[kept_len..] == dropped[..];
+        if is_unchanged {
             staged
                 .persist(path)
                 .with_context(|| format!("Failed to replace {}", path.display()))?;
@@ -424,10 +494,12 @@ fn write_entries_with<L: JsonLine>(
         }
     }
 
-    Err(anyhow!(
-        "{} kept changing while it was being merged, so it was left as it is",
-        path.display()
-    ))
+    let busy = TranscriptBusy {
+        path: path.to_path_buf(),
+        ends_in_line_being_written,
+    };
+    log::warn!("{busy}");
+    Err(busy.into())
 }
 
 fn read_if_present(path: &Path) -> Result<Vec<u8>> {
@@ -438,16 +510,17 @@ fn read_if_present(path: &Path) -> Result<Vec<u8>> {
     }
 }
 
-fn collect_lines<R: BufRead>(reader: R, path: &Path) -> Result<Vec<TranscriptLine>> {
+fn collect_lines<R: BufRead>(reader: R, path: &Path) -> Result<(Vec<TranscriptLine>, usize)> {
     let mut lines = Vec::new();
-    for_each_entry_in(reader, path, |entry, raw| {
+    let parsed_bytes = for_each_entry_in(reader, path, |entry, raw| {
         lines.push(TranscriptLine {
             entry,
             raw: raw.to_string(),
         });
         Ok(())
     })?;
-    Ok(lines)
+    let parsed_len = usize::try_from(parsed_bytes)?;
+    Ok((lines, parsed_len))
 }
 
 #[cfg(test)]
@@ -659,6 +732,26 @@ mod tests {
     }
 
     #[test]
+    fn a_half_written_last_line_is_skipped_when_reading_and_never_written_over() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let path = temp_dir.path().join("half-written.jsonl");
+        let half_written = r#"{"type":"assistant","uuid":"2","time"#;
+        let before = format!("{}{half_written}", user_line("1"));
+        std::fs::write(&path, &before).unwrap();
+
+        let session = ConversationSession::from_file(&path).unwrap();
+        assert_eq!(session.message_count(), 1);
+        assert_eq!(session.load_entries().unwrap().len(), 1);
+
+        let result = write_entries_to_file(&path, &lines_of(&user_line("3")));
+
+        let busy = result.unwrap_err();
+        let busy = busy.downcast_ref::<TranscriptBusy>().unwrap();
+        assert!(busy.ends_in_line_being_written);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    }
+
+    #[test]
     fn test_session_id_from_filename() {
         use std::fs::File;
         use std::io::Write;
@@ -810,7 +903,9 @@ mod tests {
     }
 
     fn lines_of(text: &str) -> Vec<TranscriptLine> {
-        collect_lines(text.as_bytes(), Path::new("test.jsonl")).unwrap()
+        collect_lines(text.as_bytes(), Path::new("test.jsonl"))
+            .unwrap()
+            .0
     }
 
     fn append_to(path: &Path, line: &str) {
@@ -827,7 +922,7 @@ mod tests {
         let merged = lines_of(&format!("{held}{}", user_line("3")));
 
         let mut attempts = 0;
-        write_entries_with(&path, &merged, || {
+        write_entries_with(&path, &merged, HalfWrittenLastLine::WaitForIt, || {
             attempts += 1;
             if attempts == 1 {
                 append_to(&path, &user_line("4"));
@@ -851,7 +946,7 @@ mod tests {
 
         let mut appended = String::new();
         let mut attempts = 0;
-        let result = write_entries_with(&path, &merged, || {
+        let result = write_entries_with(&path, &merged, HalfWrittenLastLine::WaitForIt, || {
             attempts += 1;
             let line = user_line(&format!("live-{attempts}"));
             append_to(&path, &line);

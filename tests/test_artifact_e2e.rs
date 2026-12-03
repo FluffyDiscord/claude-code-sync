@@ -1018,6 +1018,57 @@ fn a_push_that_drops_the_transcript_lfs_rule_commits_the_real_transcript() {
 
 #[test]
 #[serial]
+fn a_transcript_lfs_rule_an_older_version_added_back_rereads_only_transcripts() {
+    let _restore = EnvRestore::capture();
+    let repo = TempDir::new().unwrap();
+    init_git_repo(repo.path());
+    let machine = Machine::new(repo.path());
+    machine.activate();
+    seed_full_claude_home(&machine.claude());
+    push_history(Some("A"), false, None, false, false, VerbosityLevel::Quiet).unwrap();
+
+    let image = "projects/-home-user-webapp/diagram.png";
+    assert!(repo.path().join(image).exists());
+    let cleaned_log = repo.path().join(".git").join("cleaned.log");
+    git(
+        repo.path(),
+        &[
+            "config",
+            "filter.counted.clean",
+            &format!("echo %f >> '{}'; cat", cleaned_log.display()),
+        ],
+    );
+    let attributes = repo.path().join(".gitattributes");
+    let mut rules = fs::read_to_string(&attributes).unwrap();
+    rules.push_str("*.png filter=counted -text\n");
+    rules.push_str("*.jsonl filter=lfs diff=lfs merge=lfs -text\n");
+    fs::write(&attributes, rules).unwrap();
+    let an_hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    fs::File::options()
+        .write(true)
+        .open(repo.path().join(image))
+        .unwrap()
+        .set_modified(an_hour_ago)
+        .unwrap();
+    git(repo.path(), &["add", "--renormalize", "."]);
+    git(
+        repo.path(),
+        &["commit", "-qam", "an older version adds the rule back"],
+    );
+    let cleaned_by_the_older_version = fs::read_to_string(&cleaned_log).unwrap();
+    assert!(cleaned_by_the_older_version.contains(image));
+    fs::remove_file(&cleaned_log).unwrap();
+
+    push_history(Some("B"), false, None, false, false, VerbosityLevel::Quiet).unwrap();
+
+    let cleaned_by_the_push = fs::read_to_string(&cleaned_log).unwrap_or_default();
+    assert_eq!(cleaned_by_the_push, "");
+    let attributes_after = git(repo.path(), &["show", "HEAD:.gitattributes"]);
+    assert!(!attributes_after.contains("*.jsonl filter=lfs"));
+}
+
+#[test]
+#[serial]
 fn a_push_sets_an_unreadable_history_aside_instead_of_overwriting_it() {
     let _restore = EnvRestore::capture();
     let repo = TempDir::new().unwrap();

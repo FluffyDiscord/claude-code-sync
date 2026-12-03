@@ -232,8 +232,8 @@ fn a_session_used_recently_elsewhere_is_not_old_here() {
 #[test]
 fn an_unreadable_copy_keeps_the_whole_session() {
     let machines = Machines::new();
-    let old = transcript(machines.local(), PROJECT, "half-written", 400);
-    let mid_write = write_transcript(&machines.stored(), PROJECT, "half-written", "{\"type\"");
+    let old = transcript(machines.local(), PROJECT, "corrupted", 400);
+    let corrupted = write_transcript(&machines.stored(), PROJECT, "corrupted", "{\"type\"\n");
     machines.commit();
 
     let plan = machines.plan(DEFAULT_RETENTION_DAYS);
@@ -242,7 +242,7 @@ fn an_unreadable_copy_keeps_the_whole_session() {
     assert_eq!(plan.unreadable, 1);
     assert!(plan.is_empty());
     assert!(old.is_file(), "a copy that cannot be read dates nothing");
-    assert!(mid_write.is_file());
+    assert!(corrupted.is_file());
 }
 
 #[test]

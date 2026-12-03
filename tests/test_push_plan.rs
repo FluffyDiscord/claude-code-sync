@@ -357,6 +357,83 @@ fn repo_lines_local_lacks_survive_a_push_of_a_later_local_copy() {
 
 #[test]
 #[serial]
+fn a_half_written_last_line_in_the_repo_copy_is_dropped_by_the_push() {
+    let _env = ConfigEnv::new();
+    let pushed = PushedParent::new();
+    append_parent_line(&pushed.repo_parent, "repo-3", "2025-01-02T00:00:00Z");
+    let complete_lines = fs::read_to_string(&pushed.repo_parent).unwrap();
+    let mut repo_copy = fs::OpenOptions::new()
+        .append(true)
+        .open(&pushed.repo_parent)
+        .unwrap();
+    write!(repo_copy, r#"{{"type":"assistant","uuid":"repo-4","time"#).unwrap();
+    drop(repo_copy);
+    let local_line = append_parent_line(&pushed.local_parent, "local-3", "2025-01-03T00:00:00Z");
+
+    let plan = pushed.push();
+
+    assert_eq!(plan.modified, 1);
+    assert_eq!(
+        fs::read_to_string(&pushed.repo_parent).unwrap(),
+        format!("{complete_lines}{local_line}")
+    );
+}
+
+#[test]
+#[serial]
+fn an_unreadable_repo_copy_is_replaced_by_the_local_transcript() {
+    let _env = ConfigEnv::new();
+    let pushed = PushedParent::new();
+    fs::write(
+        &pushed.repo_parent,
+        "version https://git-lfs.github.com/spec/v1\noid sha256:0000\nsize 42\n",
+    )
+    .unwrap();
+    append_parent_line(&pushed.local_parent, "local-3", "2025-01-02T00:00:00Z");
+
+    pushed.push();
+
+    assert_eq!(
+        fs::read_to_string(&pushed.repo_parent).unwrap(),
+        fs::read_to_string(&pushed.local_parent).unwrap()
+    );
+}
+
+#[test]
+#[serial]
+fn a_line_still_being_written_after_discovery_does_not_stop_the_push() {
+    let _env = ConfigEnv::new();
+    let pushed = PushedParent::new();
+    let original = fs::read_to_string(&pushed.repo_parent).unwrap();
+    let local_line = append_parent_line(&pushed.local_parent, "local-3", "2025-01-02T00:00:00Z");
+    let filter = common::every_project_filter();
+    let claude = pushed.claude.path();
+    let repo = pushed.repo.path();
+    let sessions = discover_sessions(claude, &filter).unwrap();
+    let mut live = fs::OpenOptions::new()
+        .append(true)
+        .open(&pushed.local_parent)
+        .unwrap();
+    write!(live, r#"{{"type":"assistant","uuid":"local-4","time"#).unwrap();
+    drop(live);
+
+    let plan = plan_push(&sessions, claude, repo, &filter).unwrap();
+    for entry in &plan.entries {
+        let dest = repo.join(&entry.relative_path);
+        if needs_copy(entry, &dest) {
+            push_session(&sessions[entry.session_index], &dest).unwrap();
+        }
+    }
+
+    assert_eq!(plan.modified, 1);
+    assert_eq!(
+        fs::read_to_string(&pushed.repo_parent).unwrap(),
+        format!("{original}{local_line}")
+    );
+}
+
+#[test]
+#[serial]
 fn a_repo_copy_holding_every_local_line_is_left_even_when_local_is_later() {
     let _env = ConfigEnv::new();
     let pushed = PushedParent::new();
