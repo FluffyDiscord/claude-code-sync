@@ -847,8 +847,6 @@ fn only_repo_changed_since_sync(
     Ok(local_unchanged && repo_changed)
 }
 
-const REPO_VERSION_COPIES_DIR_NAME: &str = "artifacts";
-
 fn set_aside_unagreed_repo_version(
     desc: &CategoryDescriptor,
     tokens: &PathTokens,
@@ -870,9 +868,8 @@ fn set_aside_unagreed_repo_version(
         time::OffsetDateTime::now_utc(),
         time::macros::format_description!("[year][month][day]-[hour][minute][second]"),
     );
-    let copy_path = crate::conflict::conflict_copies_root()?
-        .join(REPO_VERSION_COPIES_DIR_NAME)
-        .join(format!("{key}.from-repo-{timestamp}"));
+    let copy_path =
+        crate::conflict::conflict_copies_root()?.join(format!("{key}.from-repo-{timestamp}"));
     if let Some(copies_dir) = copy_path.parent() {
         fs::create_dir_all(copies_dir)
             .with_context(|| format!("Failed to create {}", copies_dir.display()))?;

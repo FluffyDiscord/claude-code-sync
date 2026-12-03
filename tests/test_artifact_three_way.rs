@@ -19,7 +19,7 @@ fn all_on_filter() -> FilterConfig {
 
 fn saved_repo_versions(repo_relative: &str) -> Vec<String> {
     let saved_path = isolated_config_dir()
-        .join("claude-code-sync/conflicts/artifacts")
+        .join("claude-code-sync/conflicts")
         .join(repo_relative);
     let Ok(entries) = fs::read_dir(saved_path.parent().unwrap()) else {
         return Vec::new();
