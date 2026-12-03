@@ -265,7 +265,7 @@ A pull refuses these paths even when the repo holds them. Every push also keeps 
 - `pull --interactive` confirms each overwrite and each deletion.
 - A file you edit while the pull runs keeps your version.
 - A push leaves a repo copy alone when only the other machine changed it since the last sync. The next pull brings it here.
-- A push that replaces a repo version this machine never pulled saves it first as `<config dir>/conflicts/artifacts/<repo path>.from-repo-<YYYYMMDD-HHMMSS>`, with a warning. `MEMORY.md` and prompt history merge instead.
+- A push that replaces a repo version this machine never pulled saves it first as `<config dir>/conflicts/<repo path>.from-repo-<YYYYMMDD-HHMMSS>` (for example `conflicts/artifacts/settings/settings.json.from-repo-…`), with a warning. `MEMORY.md` and prompt history merge instead.
 - `history.jsonl` is never overwritten: push and pull both merge the union of lines, so prompt history only grows.
 
 ### Memory indexes
@@ -748,7 +748,7 @@ It holds:
 | `repo/` | Default clone location |
 | `operation-history.json` | Last 20 pulls and 20 pushes |
 | `snapshots/` | Undo snapshots |
-| `conflicts/` | Remote copies of transcripts that wouldn't merge; `conflicts/artifacts/` holds repo versions a push replaced |
+| `conflicts/` | Remote copies of transcripts that wouldn't merge, and repo versions a push replaced, saved under their repo path |
 | `latest-conflict-report.json` | Last conflict report |
 | `claude-code-sync.log` | One startup line per run |
 | `session-summaries.json` | Transcript summary cache |

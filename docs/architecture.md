@@ -306,7 +306,7 @@ A new category is a `CategoryId` variant, a `REGISTRY` row and an `ArtifactToggl
 
 ### Push and pull of a file
 
-Push writes the repo copy when its bytes differ, unless the local file still matches the synced hash and the repo copy doesn't: then another machine changed it, the repo copy stays, and the next pull takes it. Before push overwrites a repo copy this machine never agreed to (no synced hash, or the repo copy changed since it), it saves the repo version, with path tokens rendered, to `<config dir>/conflicts/artifacts/<repo path>.from-repo-<UTC yyyymmdd-HHMMSS>` and warns. `MEMORY.md` and `history.jsonl` merge instead and get no copy. Pull compares three versions: the local file, the repo file, and the hash both agreed on at the last sync. The comparison happens in machine form, with path tokens rendered.
+Push writes the repo copy when its bytes differ, unless the local file still matches the synced hash and the repo copy doesn't: then another machine changed it, the repo copy stays, and the next pull takes it. Before push overwrites a repo copy this machine never agreed to (no synced hash, or the repo copy changed since it), it saves the repo version, with path tokens rendered, to `<config dir>/conflicts/<repo path>.from-repo-<UTC yyyymmdd-HHMMSS>` and warns. `MEMORY.md` and `history.jsonl` merge instead and get no copy. Pull compares three versions: the local file, the repo file, and the hash both agreed on at the last sync. The comparison happens in machine form, with path tokens rendered.
 
 | Since the last synced hash | Pull plan |
 |---|---|
@@ -542,7 +542,7 @@ The config dir is:
 | `state.json` | The sync repos: v2 is `{version, active_repo, repos: {name: {sync_repo_path, has_remote, is_cloned_repo, remote_url, description}}}`. A v1 single-repo file is read too. The repo selector, `config --export`, and `remote set` or `remote remove` on `origin` rewrite it as v2. Its presence means "initialized". |
 | `operation-history.json` | Up to 20 pulls and 20 pushes. |
 | `snapshots/` | Undo snapshots. |
-| `conflicts/` | Keep-both transcript copies, as `conflicts/<project>/<session>-conflict-<time>.jsonl`, and repo versions of artifacts a push replaced, as `conflicts/artifacts/<repo path>.from-repo-<time>`. |
+| `conflicts/` | Keep-both transcript copies, as `conflicts/<project>/<session>-conflict-<time>.jsonl`, and repo versions of artifacts a push replaced, as `conflicts/<repo path>.from-repo-<time>`. |
 | `latest-conflict-report.json` | The last transcript conflict report. |
 | `session-summaries.json` | The transcript summary cache. |
 | `claude-code-sync.log` | The log file, rotated to `.log.old` past 10 MB. |
