@@ -1,6 +1,7 @@
 mod common;
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use claude_code_sync::filter::FilterConfig;
@@ -294,6 +295,55 @@ fn a_file_beside_a_transcript_that_no_commit_holds_keeps_the_whole_session() {
         assert!(old.is_file(), "committed copy {committed_copy:?}");
         assert!(attachment.is_file(), "committed copy {committed_copy:?}");
     }
+}
+
+#[test]
+fn a_session_resumed_between_the_check_and_the_purge_is_kept() {
+    let machines = Machines::new();
+    let (resumed, resumed_stored) = machines.pushed("resumed", 400);
+    let (untouched, _) = machines.pushed("untouched", 400);
+    let plan = machines.plan(DEFAULT_RETENTION_DAYS);
+    assert_eq!(plan.targets.len(), 2);
+
+    let mut transcript = fs::OpenOptions::new().append(true).open(&resumed).unwrap();
+    transcript
+        .write_all(entry("resumed", "u2", 0).as_bytes())
+        .unwrap();
+    drop(transcript);
+    let report = purge::apply(&plan).unwrap();
+
+    assert_eq!(report.changed, vec!["resumed".to_string()]);
+    assert_eq!(report.sessions, 1);
+    assert!(fs::read_to_string(&resumed).unwrap().contains("\"u2\""));
+    assert!(resumed_stored.is_file());
+    assert!(!untouched.exists());
+}
+
+#[test]
+fn a_file_written_into_a_session_after_the_check_keeps_the_session() {
+    let machines = Machines::new();
+    let (old, stored) = machines.pushed("old-session", 400);
+    let session_dir = old.parent().unwrap().join("old-session");
+    let stored_session_dir = stored.parent().unwrap().join("old-session");
+    for dir in [&session_dir, &stored_session_dir] {
+        fs::create_dir_all(dir.join("tool-results")).unwrap();
+        fs::write(dir.join("tool-results/out.txt"), "output").unwrap();
+    }
+    machines.commit();
+    let plan = machines.plan(DEFAULT_RETENTION_DAYS);
+    assert_eq!(plan.targets.len(), 1);
+
+    let unchecked = session_dir.join("subagents/agent-new.jsonl");
+    fs::create_dir_all(unchecked.parent().unwrap()).unwrap();
+    fs::write(&unchecked, entry("agent-new", "u3", 0)).unwrap();
+    let report = purge::apply(&plan).unwrap();
+
+    assert_eq!(report.changed, vec!["old-session".to_string()]);
+    assert_eq!(report.sessions, 0);
+    assert!(unchecked.is_file(), "no commit was ever checked for it");
+    assert!(session_dir.join("tool-results/out.txt").is_file());
+    assert!(old.is_file());
+    assert!(stored.is_file());
 }
 
 fn git(directory: &Path, arguments: &[&str]) {

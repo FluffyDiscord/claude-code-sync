@@ -7,6 +7,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread::JoinHandle;
+use std::time::SystemTime;
 use time::{Duration, OffsetDateTime};
 
 use crate::git::GitRepo;
@@ -18,12 +19,31 @@ pub const DEFAULT_RETENTION_DAYS: u32 = 180;
 
 pub const CLAUDE_CODE_DEFAULT_RETENTION_DAYS: u32 = 30;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedFile {
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub modified: Option<SystemTime>,
+}
+
+impl PlannedFile {
+    fn stat(path: PathBuf) -> Self {
+        let metadata = std::fs::symlink_metadata(&path).ok();
+        PlannedFile {
+            bytes: metadata.as_ref().map_or(0, std::fs::Metadata::len),
+            modified: metadata.and_then(|metadata| metadata.modified().ok()),
+            path,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PurgeTarget {
     pub session_id: String,
     pub last_activity: OffsetDateTime,
     pub age_days: i64,
-    pub paths: Vec<PathBuf>,
+    pub transcripts: Vec<PathBuf>,
+    pub files: Vec<PlannedFile>,
     pub bytes: u64,
 }
 
@@ -56,6 +76,7 @@ pub struct PurgeReport {
     pub sessions: usize,
     pub files: usize,
     pub bytes: u64,
+    pub changed: Vec<String>,
     pub failures: Vec<String>,
 }
 
@@ -90,15 +111,15 @@ fn claude_code_retention_days(claude_dir: &Path) -> u32 {
     configured.unwrap_or(CLAUDE_CODE_DEFAULT_RETENTION_DAYS)
 }
 
-const COMMITTED_FILES_PER_CHUNK: usize = 256;
+const COMMITTED_BYTES_PER_CHUNK: usize = 256 * 1024 * 1024;
 
 #[derive(Default)]
 struct SessionCopies {
     last_activity: Option<OffsetDateTime>,
     undatable: bool,
-    paths: Vec<PathBuf>,
+    transcripts: Vec<PathBuf>,
+    files: Vec<PlannedFile>,
     local_files: Vec<PathBuf>,
-    bytes: u64,
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -326,11 +347,11 @@ impl CommittedFiles {
         let mut output = BufReader::new(stdout);
 
         let mut held = Vec::new();
-        for chunk in comparisons.chunks(COMMITTED_FILES_PER_CHUNK) {
-            let contents = chunk
-                .iter()
-                .map(|_| read_batch_object(&mut output))
-                .collect::<Result<Vec<_>>>()?;
+        let mut pending = comparisons;
+        while !pending.is_empty() {
+            let contents = read_batch_chunk(&mut output, pending.len())?;
+            let (chunk, rest) = pending.split_at(contents.len());
+            pending = rest;
             let chunk_held: Vec<PathBuf> = chunk
                 .par_iter()
                 .zip(contents)
@@ -384,6 +405,17 @@ fn holds(committed: &[u8], local_file: &Path) -> bool {
     local_entries.is_subset(&readable_entry_keys(committed))
 }
 
+fn read_batch_chunk(output: &mut impl BufRead, most: usize) -> Result<Vec<Option<Vec<u8>>>> {
+    let mut contents = Vec::new();
+    let mut chunk_bytes = 0;
+    while contents.len() < most && chunk_bytes < COMMITTED_BYTES_PER_CHUNK {
+        let content = read_batch_object(output)?;
+        chunk_bytes += content.as_ref().map_or(0, Vec::len);
+        contents.push(content);
+    }
+    Ok(contents)
+}
+
 fn read_batch_object(output: &mut impl BufRead) -> Result<Option<Vec<u8>>> {
     let mut header = String::new();
     let header_bytes = output.read_line(&mut header)?;
@@ -425,16 +457,17 @@ pub fn plan(
         let is_local = transcripts_root == claude_projects_dir;
         let transcripts = transcripts(transcripts_root);
         let progress = crate::progress::bar(transcripts.len(), "Checking transcript ages");
-        let summarized: Vec<(PathBuf, Result<crate::parser::ConversationSession>)> = transcripts
+        let summarized: Vec<SummarizedTranscript> = transcripts
             .into_par_iter()
             .progress_with(progress)
             .map(|transcript| {
+                let files = session_files(std::slice::from_ref(&transcript));
                 let summary = cache.summarize(&transcript).map(|cached| cached.session);
-                (transcript, summary)
+                (transcript, files, summary)
             })
             .collect();
 
-        for (transcript, summary) in summarized {
+        for (transcript, files, summary) in summarized {
             let session = match summary {
                 Ok(session) => session,
                 Err(error) => {
@@ -447,20 +480,16 @@ pub fn plan(
                 }
             };
 
-            let paths: Vec<PathBuf> = std::iter::once(transcript.clone())
-                .chain(sidecars(&transcript))
-                .collect();
-            let bytes: u64 = paths.iter().map(|path| path_size(path)).sum();
             let last_activity = last_activity(&session);
 
             let copies = by_session.entry(session.session_id.clone()).or_default();
             if is_local {
                 copies
                     .local_files
-                    .extend(paths.iter().flat_map(|path| files_within(path)));
+                    .extend(files.iter().map(|file| file.path.clone()));
             }
-            copies.paths.extend(paths);
-            copies.bytes += bytes;
+            copies.transcripts.push(transcript);
+            copies.files.extend(files);
             copies.undatable |= last_activity.is_none();
             copies.last_activity = copies.last_activity.max(last_activity);
         }
@@ -498,12 +527,15 @@ pub fn plan(
             plan.unsynced += 1;
             continue;
         }
+        let mut files = copies.files;
+        sort_files(&mut files);
         plan.targets.push(PurgeTarget {
             session_id,
             last_activity,
             age_days: (now - last_activity).whole_days(),
-            paths: copies.paths,
-            bytes: copies.bytes,
+            transcripts: copies.transcripts,
+            bytes: files.iter().map(|file| file.bytes).sum(),
+            files,
         });
     }
 
@@ -515,27 +547,71 @@ pub fn apply(plan: &PurgePlan) -> Result<PurgeReport> {
     let mut report = PurgeReport::default();
 
     for target in &plan.targets {
+        let current_files = session_files(&target.transcripts);
+        if current_files != target.files {
+            report.changed.push(target.session_id.clone());
+            continue;
+        }
+
         report.sessions += 1;
-        for path in &target.paths {
-            let bytes = path_size(path);
-            let removed = if path.is_dir() {
-                std::fs::remove_dir_all(path)
-            } else if path.is_file() {
-                std::fs::remove_file(path)
-            } else {
-                continue;
-            };
-            match removed {
+        for file in &target.files {
+            match std::fs::remove_file(&file.path) {
                 Ok(()) => {
                     report.files += 1;
-                    report.bytes += bytes;
+                    report.bytes += file.bytes;
                 }
-                Err(error) => report.failures.push(format!("{}: {error}", path.display())),
+                Err(error) => report
+                    .failures
+                    .push(format!("{}: {error}", file.path.display())),
             }
         }
+        remove_empty_session_directories(&target.transcripts);
     }
 
     Ok(report)
+}
+
+type SummarizedTranscript = (
+    PathBuf,
+    Vec<PlannedFile>,
+    Result<crate::parser::ConversationSession>,
+);
+
+fn session_files(transcripts: &[PathBuf]) -> Vec<PlannedFile> {
+    let mut files: Vec<PlannedFile> = transcripts
+        .iter()
+        .flat_map(|transcript| std::iter::once(transcript.clone()).chain(sidecars(transcript)))
+        .flat_map(|path| files_within(&path))
+        .map(PlannedFile::stat)
+        .collect();
+    sort_files(&mut files);
+    files
+}
+
+fn sort_files(files: &mut Vec<PlannedFile>) {
+    files.sort_by(|left, right| left.path.cmp(&right.path));
+    files.dedup();
+}
+
+fn remove_empty_session_directories(transcripts: &[PathBuf]) {
+    let directories = transcripts
+        .iter()
+        .flat_map(|transcript| sidecars(transcript))
+        .flat_map(|sidecar| {
+            walkdir::WalkDir::new(sidecar)
+                .follow_links(false)
+                .contents_first(true)
+                .into_iter()
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| entry.file_type().is_dir())
+                .map(walkdir::DirEntry::into_path)
+                .collect::<Vec<_>>()
+        });
+    for directory in directories {
+        if let Err(error) = std::fs::remove_dir(&directory) {
+            log::debug!("Kept {}: {error}", directory.display());
+        }
+    }
 }
 
 pub fn open_sync_repo(repo_root: &Path) -> Result<GitRepo> {
@@ -556,15 +632,14 @@ pub fn ensure_nothing_uncommitted(repo: &GitRepo) -> Result<()> {
     Ok(())
 }
 
-pub fn commit_removals(repo: &GitRepo, plan: &PurgePlan) -> Result<bool> {
+pub fn commit_removals(repo: &GitRepo, plan: &PurgePlan, report: &PurgeReport) -> Result<bool> {
     repo.stage_all()?;
     if !repo.has_changes()? {
         return Ok(false);
     }
     repo.commit(&format!(
         "Purge {} transcripts older than {} days",
-        plan.targets.len(),
-        plan.retention_days
+        report.sessions, plan.retention_days
     ))?;
     Ok(true)
 }
@@ -712,20 +787,6 @@ fn finish_writing(writer: JoinHandle<std::io::Result<()>>) -> Result<()> {
 fn last_activity(session: &crate::parser::ConversationSession) -> Option<OffsetDateTime> {
     let stamp = session.latest_timestamp()?;
     crate::datetime::parse_rfc3339(stamp)
-}
-
-fn path_size(path: &Path) -> u64 {
-    if path.is_dir() {
-        return walkdir::WalkDir::new(path)
-            .follow_links(false)
-            .into_iter()
-            .filter_map(|entry| entry.ok())
-            .filter_map(|entry| entry.metadata().ok())
-            .filter(|metadata| metadata.is_file())
-            .map(|metadata| metadata.len())
-            .sum();
-    }
-    std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }
 
 #[cfg(test)]
