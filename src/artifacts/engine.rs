@@ -286,7 +286,11 @@ fn collect(
 }
 
 #[cfg_attr(not(unix), allow(unused_variables))]
-fn write_atomic(path: &Path, content: &[u8], mode_source: &Path) -> Result<()> {
+fn stage_beside(
+    path: &Path,
+    content: &[u8],
+    mode_source: &Path,
+) -> Result<tempfile::NamedTempFile> {
     let parent = path
         .parent()
         .with_context(|| format!("No parent directory for {}", path.display()))?;
@@ -299,9 +303,89 @@ fn write_atomic(path: &Path, content: &[u8], mode_source: &Path) -> Result<()> {
             set_mode(tmp.path(), mode);
         }
     }
-    tmp.persist(path)
+    Ok(tmp)
+}
+
+fn write_atomic(path: &Path, content: &[u8], mode_source: &Path) -> Result<()> {
+    stage_beside(path, content, mode_source)?
+        .persist(path)
         .with_context(|| format!("Failed to persist {}", path.display()))?;
     Ok(())
+}
+
+const MAX_MERGE_ATTEMPTS: usize = 5;
+
+#[derive(Debug, PartialEq, Eq)]
+enum MergeOutcome {
+    Written(usize),
+    AlreadyMerged,
+    KeptChanging,
+}
+
+fn read_if_present(path: &Path) -> Result<Vec<u8>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error).with_context(|| format!("Failed to read {}", path.display())),
+    }
+}
+
+fn write_merged(
+    path: &Path,
+    mode_source: &Path,
+    merge: impl Fn(&[u8]) -> (Vec<u8>, usize),
+) -> Result<MergeOutcome> {
+    write_merged_with(path, mode_source, merge, || {})
+}
+
+fn write_merged_with(
+    path: &Path,
+    mode_source: &Path,
+    merge: impl Fn(&[u8]) -> (Vec<u8>, usize),
+    mut before_replace: impl FnMut(),
+) -> Result<MergeOutcome> {
+    for _ in 0..MAX_MERGE_ATTEMPTS {
+        let held = read_if_present(path)?;
+        let (merged, new_entries) = merge(&held);
+        if merged == held {
+            return Ok(MergeOutcome::AlreadyMerged);
+        }
+        let staged = stage_beside(path, &merged, mode_source)?;
+        before_replace();
+        let current = read_if_present(path)?;
+        if current == held {
+            staged
+                .persist(path)
+                .with_context(|| format!("Failed to persist {}", path.display()))?;
+            return Ok(MergeOutcome::Written(new_entries));
+        }
+    }
+    Ok(MergeOutcome::KeptChanging)
+}
+
+fn hash_of_file(path: &Path) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    Some(tracked::hash_content(&bytes))
+}
+
+fn changed_since_planned(path: &Path, planned_hash: &Option<String>) -> bool {
+    let current_hash = hash_of_file(path);
+    current_hash != *planned_hash
+}
+
+fn warn_kept_changing(path: &Path) {
+    log::warn!(
+        "{} kept changing while it was being merged, so it was left as it is; \
+         the next pull merges it",
+        path.display()
+    );
+}
+
+fn warn_kept_after_planning(path: &Path) {
+    log::warn!(
+        "{} changed here after the pull was planned; kept this machine's version",
+        path.display()
+    );
 }
 
 #[cfg(unix)]
@@ -406,6 +490,7 @@ fn compare_or_push_artifacts(
     let tracked_before = load_tracked(claude_dir, repo_root, filter);
     let mut tracked_now = TrackedPaths::new();
     let synced_indexes = tracked::load_synced_indexes(claude_dir, repo_root);
+    let synced_hashes = tracked::load_synced_hashes(claude_dir, repo_root);
 
     for desc in active_categories(filter) {
         let mut counts = CategoryCounts::new(desc.id);
@@ -441,6 +526,26 @@ fn compare_or_push_artifacts(
                     &category_root,
                     repo_root,
                 ));
+                let not_pushed: Vec<String> =
+                    tracked_under(&tracked_before, &category_root, repo_root)
+                        .into_iter()
+                        .filter(|key| !pushed.contains(key))
+                        .collect();
+                let category_prefix = repo_relative(repo_root, &category_root).unwrap_or_default();
+                pushed.extend(still_present_here(
+                    desc,
+                    claude_dir,
+                    filter,
+                    &category_prefix,
+                    &not_pushed,
+                ));
+                pushed.extend(changed_in_repo_since_sync(
+                    desc,
+                    &tokens,
+                    &synced_hashes,
+                    repo_root,
+                    &not_pushed,
+                )?);
                 let removed =
                     remove_from_repo(&tracked_before, &pushed, &category_root, repo_root, writes)?;
                 counts.deleted += removed.len();
@@ -507,11 +612,28 @@ fn compare_or_push_artifacts(
                         src_bytes = drop_entries_without_file(&src_bytes, memory_dir);
                     }
 
+                    let repo_differs = existed && fs::read(&dest)? != src_bytes;
+                    let repo_newer_than_local = repo_differs
+                        && !unions_index
+                        && only_repo_changed_since_sync(
+                            desc,
+                            &tokens,
+                            &synced_hashes,
+                            repo_root,
+                            &file.abs,
+                            &dest,
+                        )?;
                     if !existed {
                         write(&dest, &src_bytes, &file.abs)?;
                         counts.added += 1;
                         report.record(desc.id, ArtifactChangeKind::Added, &file.rel);
-                    } else if fs::read(&dest)? != src_bytes {
+                    } else if repo_newer_than_local {
+                        log::info!(
+                            "{} changed on another machine and not here; the repo copy is kept",
+                            file.rel.display()
+                        );
+                        counts.unchanged += 1;
+                    } else if repo_differs {
                         write(&dest, &src_bytes, &file.abs)?;
                         counts.modified += 1;
                         report.record(desc.id, ArtifactChangeKind::Modified, &file.rel);
@@ -647,6 +769,75 @@ fn tracked_under(tracked: &TrackedPaths, category_root: &Path, repo_root: &Path)
         .collect()
 }
 
+fn still_present_here(
+    desc: &CategoryDescriptor,
+    claude_dir: &Path,
+    filter: &FilterConfig,
+    category_prefix: &str,
+    not_pushed: &[String],
+) -> Vec<String> {
+    not_pushed
+        .iter()
+        .filter(|key| {
+            let rel = Path::new(key)
+                .strip_prefix(category_prefix)
+                .unwrap_or(Path::new(key));
+            let never_synced = is_unsafe_rel_path(rel) || is_denied(rel);
+            if never_synced || extension_excluded(desc, rel) {
+                return false;
+            }
+            let local_path = local_destination(desc, claude_dir, rel, filter);
+            local_path.is_ok_and(|local_path| local_path.is_file())
+        })
+        .cloned()
+        .collect()
+}
+
+fn changed_in_repo_since_sync(
+    desc: &CategoryDescriptor,
+    tokens: &PathTokens,
+    synced_hashes: &SyncedHashes,
+    repo_root: &Path,
+    not_pushed: &[String],
+) -> Result<Vec<String>> {
+    let mut changed = Vec::new();
+    for key in not_pushed {
+        let Some(base_hash) = synced_hashes.get(key) else {
+            continue;
+        };
+        let repo_path = repo_root.join(key);
+        if !repo_path.is_file() {
+            continue;
+        }
+        let repo_hash = tracked::hash_content(&machine_bytes(desc, tokens, &repo_path)?);
+        if repo_hash != *base_hash {
+            changed.push(key.clone());
+        }
+    }
+    Ok(changed)
+}
+
+fn only_repo_changed_since_sync(
+    desc: &CategoryDescriptor,
+    tokens: &PathTokens,
+    synced_hashes: &SyncedHashes,
+    repo_root: &Path,
+    local_path: &Path,
+    repo_path: &Path,
+) -> Result<bool> {
+    let Some(key) = repo_relative(repo_root, repo_path) else {
+        return Ok(false);
+    };
+    let Some(base_hash) = synced_hashes.get(&key) else {
+        return Ok(false);
+    };
+    let local_hash = tracked::hash_content(&local_machine_bytes(desc, tokens, local_path)?);
+    let repo_hash = tracked::hash_content(&machine_bytes(desc, tokens, repo_path)?);
+    let local_unchanged = local_hash == *base_hash;
+    let repo_changed = repo_hash != *base_hash;
+    Ok(local_unchanged && repo_changed)
+}
+
 fn remove_from_repo(
     tracked_before: &TrackedPaths,
     pushed: &TrackedPaths,
@@ -682,6 +873,7 @@ pub struct PlannedWrite {
     pub local_path: PathBuf,
     pub repo_path: PathBuf,
     pub category_path: PathBuf,
+    pub local_hash: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -712,6 +904,7 @@ pub struct PlannedDelete {
     pub category: CategoryId,
     pub local_path: PathBuf,
     pub category_path: PathBuf,
+    pub local_hash: Option<String>,
 }
 
 impl PullPlan {
@@ -1003,11 +1196,12 @@ pub fn plan_pull(claude_dir: &Path, repo_root: &Path, filter: &FilterConfig) -> 
                     present.insert(tracked_path);
                 }
             }
-            let write = PlannedWrite {
+            let mut write = PlannedWrite {
                 category: desc.id,
                 local_path: local_path.clone(),
                 repo_path: repo_path.clone(),
                 category_path: rel.clone(),
+                local_hash: None,
             };
 
             let synced_key = repo_relative(repo_root, &repo_path).unwrap_or_default();
@@ -1070,6 +1264,7 @@ pub fn plan_pull(claude_dir: &Path, repo_root: &Path, filter: &FilterConfig) -> 
                             Some(base_hash) => (repo_hash != *base_hash, local_hash != *base_hash),
                             None => (true, true),
                         };
+                        write.local_hash = hash_of_file(&local_path);
                         if !repo_changed {
                             plan.kept_local.push(write);
                         } else if !local_changed {
@@ -1139,17 +1334,15 @@ pub fn plan_pull(claude_dir: &Path, repo_root: &Path, filter: &FilterConfig) -> 
             if !local_path.is_file() {
                 continue;
             }
+            let local_hash = tracked::hash_content(&fs::read(&local_path)?);
             let edited_here_since_sync = match synced_hashes.get(&gone) {
-                Some(base_hash) => {
-                    let local_bytes = fs::read(&local_path)?;
-                    let local_hash = tracked::hash_content(&local_bytes);
-                    local_hash != *base_hash
-                }
-                None => is_union_index(desc, &rel),
+                Some(base_hash) => local_hash != *base_hash,
+                None => true,
             };
             if edited_here_since_sync {
                 log::warn!(
-                    "{} was deleted on another machine but edited here since; kept, \
+                    "{} was deleted on another machine but may have changed here since the \
+                     last sync; kept, \
                      the next push brings it back unless a .gitignore excludes it",
                     local_path.display()
                 );
@@ -1158,6 +1351,7 @@ pub fn plan_pull(claude_dir: &Path, repo_root: &Path, filter: &FilterConfig) -> 
                     category: desc.id,
                     local_path,
                     category_path: rel,
+                    local_hash: Some(local_hash),
                 });
             }
         }
@@ -1189,6 +1383,11 @@ pub fn apply_pull(plan: &PullPlan, interactive: bool) -> Result<ArtifactReport> 
 
     for write in &plan.creates {
         let bytes = machine_bytes(descriptor(write.category), &plan.tokens, &write.repo_path)?;
+        if changed_since_planned(&write.local_path, &write.local_hash) {
+            warn_kept_after_planning(&write.local_path);
+            counts_for(&mut by_category, write.category).skipped += 1;
+            continue;
+        }
         write_atomic(&write.local_path, &bytes, &write.repo_path)?;
         counts_for(&mut by_category, write.category).added += 1;
         report.record(
@@ -1219,6 +1418,11 @@ pub fn apply_pull(plan: &PullPlan, interactive: bool) -> Result<ArtifactReport> 
         } else {
             bytes
         };
+        if changed_since_planned(&write.local_path, &write.local_hash) {
+            warn_kept_after_planning(&write.local_path);
+            counts_for(&mut by_category, write.category).skipped += 1;
+            continue;
+        }
         write_atomic(&write.local_path, &bytes, &write.repo_path)?;
         counts_for(&mut by_category, write.category).modified += 1;
         report.record(
@@ -1264,6 +1468,11 @@ pub fn apply_pull(plan: &PullPlan, interactive: bool) -> Result<ArtifactReport> 
         if local_already_holds_it {
             continue;
         }
+        if changed_since_planned(&write.local_path, &write.local_hash) {
+            warn_kept_after_planning(&write.local_path);
+            counts_for(&mut by_category, write.category).skipped += 1;
+            continue;
+        }
         write_atomic(&write.local_path, &bytes, &write.repo_path)?;
         counts_for(&mut by_category, write.category).modified += 1;
         report.record(
@@ -1276,21 +1485,28 @@ pub fn apply_pull(plan: &PullPlan, interactive: bool) -> Result<ArtifactReport> 
     for write in &plan.unions {
         let desc = descriptor(write.category);
         let repo_bytes = machine_bytes(desc, &plan.tokens, &write.repo_path)?;
-        let local_bytes = fs::read(&write.local_path).unwrap_or_default();
-        let (merged, new_entries) = match desc.merge {
+        let base = index_base(&plan.synced_indexes, &plan.repo_root, &write.repo_path);
+        let merge = |local_bytes: &[u8]| match desc.merge {
             MergeStrategy::UnionMemoryIndex => {
-                let base = index_base(&plan.synced_indexes, &plan.repo_root, &write.repo_path);
-                merge_memory_index_3way(base, &local_bytes, &repo_bytes)
+                merge_memory_index_3way(base, local_bytes, &repo_bytes)
             }
             _ => {
                 let (text, lines) = merge_history_lines(
-                    &String::from_utf8_lossy(&local_bytes),
+                    &String::from_utf8_lossy(local_bytes),
                     &String::from_utf8_lossy(&repo_bytes),
                 );
                 (text.into_bytes(), lines)
             }
         };
-        write_atomic(&write.local_path, &merged, &write.repo_path)?;
+        let new_entries = match write_merged(&write.local_path, &write.repo_path, merge)? {
+            MergeOutcome::Written(new_entries) => new_entries,
+            MergeOutcome::AlreadyMerged => continue,
+            MergeOutcome::KeptChanging => {
+                warn_kept_changing(&write.local_path);
+                counts_for(&mut by_category, write.category).skipped += 1;
+                continue;
+            }
+        };
         let counts = counts_for(&mut by_category, write.category);
         counts.modified += 1;
         counts.merged_entries += new_entries;
@@ -1322,7 +1538,13 @@ pub fn apply_pull(plan: &PullPlan, interactive: bool) -> Result<ArtifactReport> 
             counts_for(&mut by_category, delete.category).skipped += 1;
             continue;
         }
-        if delete.local_path.is_file() {
+        let still_here = delete.local_path.is_file();
+        if still_here && changed_since_planned(&delete.local_path, &delete.local_hash) {
+            warn_kept_after_planning(&delete.local_path);
+            counts_for(&mut by_category, delete.category).skipped += 1;
+            continue;
+        }
+        if still_here {
             fs::remove_file(&delete.local_path)
                 .with_context(|| format!("Failed to remove {}", delete.local_path.display()))?;
         }
@@ -1335,13 +1557,11 @@ pub fn apply_pull(plan: &PullPlan, interactive: bool) -> Result<ArtifactReport> 
     }
 
     for index in plan.memory_indexes_to_prune() {
-        let Ok(bytes) = fs::read(&index) else {
-            continue;
-        };
         let memory_dir = index.parent().unwrap_or(&plan.claude_dir);
-        let pruned = drop_entries_without_file(&bytes, memory_dir);
-        if pruned != bytes {
-            write_atomic(&index, &pruned, &index)?;
+        let prune = |bytes: &[u8]| (drop_entries_without_file(bytes, memory_dir), 0);
+        let outcome = write_merged(&index, &index, prune)?;
+        if outcome == MergeOutcome::KeptChanging {
+            warn_kept_changing(&index);
         }
     }
 
@@ -1457,4 +1677,67 @@ pub fn ensure_ignore_files(repo_root: &Path) -> Result<bool> {
     }
     fs::write(&path, updated)?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn history_line(timestamp: u64, display: &str) -> String {
+        format!("{{\"display\":\"{display}\",\"timestamp\":{timestamp}}}\n")
+    }
+
+    #[test]
+    fn a_line_appended_during_the_history_merge_survives_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = dir.path().join("history.jsonl");
+        fs::write(&history, history_line(1000, "local")).unwrap();
+        let remote = history_line(2000, "remote");
+        let live = history_line(3000, "live session");
+        let merge = |local: &[u8]| {
+            let (text, lines) = merge_history_lines(&String::from_utf8_lossy(local), &remote);
+            (text.into_bytes(), lines)
+        };
+        let mut appended_once = false;
+        let append_live_line = || {
+            if appended_once {
+                return;
+            }
+            appended_once = true;
+            let mut text = fs::read_to_string(&history).unwrap();
+            text.push_str(&live);
+            fs::write(&history, text).unwrap();
+        };
+
+        let outcome = write_merged_with(&history, &history, merge, append_live_line).unwrap();
+
+        assert_eq!(outcome, MergeOutcome::Written(1));
+        let merged = fs::read_to_string(&history).unwrap();
+        assert!(merged.contains("\"local\""), "{merged}");
+        assert!(merged.contains("\"remote\""), "{merged}");
+        assert!(merged.contains("\"live session\""), "{merged}");
+    }
+
+    #[test]
+    fn a_file_that_never_settles_is_left_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = dir.path().join(MEMORY_INDEX_FILE);
+        fs::write(&index, "- [A](a.md) a\n").unwrap();
+        let mut writes = 0;
+        let keep_writing = || {
+            writes += 1;
+            fs::write(&index, format!("- [A](a.md) a\n- [L{writes}](l.md) l\n")).unwrap();
+        };
+        let add_remote_entry = |local: &[u8]| {
+            let mut merged = local.to_vec();
+            merged.extend_from_slice(b"- [R](r.md) r\n");
+            (merged, 1)
+        };
+
+        let outcome = write_merged_with(&index, &index, add_remote_entry, keep_writing).unwrap();
+
+        assert_eq!(outcome, MergeOutcome::KeptChanging);
+        let last_write = format!("- [A](a.md) a\n- [L{MAX_MERGE_ATTEMPTS}](l.md) l\n");
+        assert_eq!(fs::read_to_string(&index).unwrap(), last_write);
+    }
 }

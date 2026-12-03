@@ -352,6 +352,127 @@ fn a_corrupt_record_is_set_aside_and_local_edits_survive_the_pull() {
 }
 
 #[test]
+fn a_skill_without_a_base_survives_a_remote_deletion() {
+    let (repo, a, b) = two_machines_in_sync(&[
+        ("skills/s/SKILL.md", "v1\n"),
+        ("skills/keep/SKILL.md", "keep\n"),
+    ]);
+    drop_synced_state(b.path());
+    fs::remove_dir_all(a.path().join("skills/s")).unwrap();
+    push(a.path(), repo.path());
+
+    pull(b.path(), repo.path());
+
+    assert_eq!(read(&b.path().join("skills/s/SKILL.md")), "v1\n");
+}
+
+#[test]
+fn a_push_keeps_a_repo_copy_only_the_other_machine_changed() {
+    let (repo, a, b) = two_machines_in_sync(&[("skills/s/SKILL.md", "v1\n")]);
+    write(&a.path().join("skills/s/SKILL.md"), "edited on A\n");
+    push(a.path(), repo.path());
+
+    push(b.path(), repo.path());
+
+    let repo_skill = repo.path().join("artifacts/skills/s/SKILL.md");
+    assert_eq!(read(&repo_skill), "edited on A\n");
+    pull(b.path(), repo.path());
+    assert_eq!(read(&b.path().join("skills/s/SKILL.md")), "edited on A\n");
+}
+
+#[test]
+fn a_push_keeps_a_repo_copy_the_other_machine_changed_and_this_one_deleted() {
+    let (repo, a, b) = two_machines_in_sync(&[
+        ("skills/s/SKILL.md", "v1\n"),
+        ("skills/keep/SKILL.md", "keep\n"),
+    ]);
+    write(&a.path().join("skills/s/SKILL.md"), "edited on A\n");
+    push(a.path(), repo.path());
+    fs::remove_dir_all(b.path().join("skills/s")).unwrap();
+
+    push(b.path(), repo.path());
+
+    let repo_skill = repo.path().join("artifacts/skills/s/SKILL.md");
+    assert_eq!(read(&repo_skill), "edited on A\n");
+}
+
+#[test]
+fn a_pull_keeps_local_changes_made_after_it_was_planned() {
+    let (repo, a, b) =
+        two_machines_in_sync(&[("skills/s/SKILL.md", "v1\n"), ("skills/d/SKILL.md", "d\n")]);
+    write(&a.path().join("skills/s/SKILL.md"), "edited on A\n");
+    fs::remove_dir_all(a.path().join("skills/d")).unwrap();
+    write(&a.path().join("skills/n/SKILL.md"), "new on A\n");
+    push(a.path(), repo.path());
+    let plan = plan_pull(b.path(), repo.path(), &all_on_filter()).unwrap();
+    assert_eq!(
+        (
+            plan.overwrites.len(),
+            plan.deletes.len(),
+            plan.creates.len()
+        ),
+        (1, 1, 1)
+    );
+
+    write(
+        &b.path().join("skills/s/SKILL.md"),
+        "edited on B meanwhile\n",
+    );
+    write(
+        &b.path().join("skills/d/SKILL.md"),
+        "edited on B meanwhile\n",
+    );
+    write(
+        &b.path().join("skills/n/SKILL.md"),
+        "created on B meanwhile\n",
+    );
+    let report = apply_pull(&plan, false).unwrap();
+
+    assert_eq!(
+        read(&b.path().join("skills/s/SKILL.md")),
+        "edited on B meanwhile\n"
+    );
+    assert_eq!(
+        read(&b.path().join("skills/d/SKILL.md")),
+        "edited on B meanwhile\n"
+    );
+    assert_eq!(
+        read(&b.path().join("skills/n/SKILL.md")),
+        "created on B meanwhile\n"
+    );
+    let kept: usize = report.counts.iter().map(|counts| counts.skipped).sum();
+    assert_eq!(kept, 3);
+    assert!(report.changes.is_empty(), "{:?}", report.changes);
+}
+
+#[test]
+fn a_file_a_gitignore_newly_excludes_stays_in_the_repo_and_on_other_machines() {
+    let (repo, a, b) = two_machines_in_sync(&[
+        ("skills/s/SKILL.md", "v1\n"),
+        ("skills/s/__pycache__/stats.pyc", "bytecode\n"),
+    ]);
+    write(&a.path().join("skills/s/.gitignore"), "__pycache__/\n");
+    write(
+        &a.path().join("skills/s/__pycache__/stats.pyc"),
+        "rebuilt on A\n",
+    );
+
+    push(a.path(), repo.path());
+    pull(b.path(), repo.path());
+
+    let repo_bytecode = repo.path().join("artifacts/skills/s/__pycache__/stats.pyc");
+    assert_eq!(read(&repo_bytecode), "bytecode\n");
+    assert_eq!(
+        read(&b.path().join("skills/s/__pycache__/stats.pyc")),
+        "bytecode\n"
+    );
+    assert_eq!(
+        read(&b.path().join("skills/s/.gitignore")),
+        "__pycache__/\n"
+    );
+}
+
+#[test]
 fn a_skill_deleted_here_stays_deleted_after_a_push_with_skills_off() {
     let (repo, _a, b) =
         two_machines_in_sync(&[("skills/s/SKILL.md", "v1\n"), ("rules/r.md", "r\n")]);
