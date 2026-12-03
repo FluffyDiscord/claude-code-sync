@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use colored::Colorize;
 use indicatif::ParallelProgressIterator;
 use rayon::prelude::*;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
@@ -27,28 +28,40 @@ pub(crate) fn claude_projects_dir() -> Result<PathBuf> {
     Ok(claude_home_dir()?.join("projects"))
 }
 
+pub struct DiscoveredSessions {
+    pub sessions: Vec<ConversationSession>,
+    pub filtered_out: HashSet<PathBuf>,
+}
+
 pub fn discover_sessions(
     base_path: &Path,
     filter: &FilterConfig,
 ) -> Result<Vec<ConversationSession>> {
-    let transcripts: Vec<PathBuf> = WalkDir::new(base_path)
+    Ok(discover_sessions_and_filtered_out(base_path, filter)?.sessions)
+}
+
+pub fn discover_sessions_and_filtered_out(
+    base_path: &Path,
+    filter: &FilterConfig,
+) -> Result<DiscoveredSessions> {
+    let (transcripts, filtered_out): (Vec<PathBuf>, Vec<PathBuf>) = WalkDir::new(base_path)
         .follow_links(false)
         .into_iter()
         .filter_map(|entry| entry.ok())
         .map(|entry| entry.into_path())
         .filter(|path| path.extension().and_then(|s| s.to_str()) == Some("jsonl"))
-        .filter(|path| {
+        .partition(|path| {
             let relative = path.strip_prefix(base_path).unwrap_or(path);
-            crate::project_map::is_synced_path(filter, relative)
-        })
-        .filter(|path| {
-            let included = filter.should_include(path);
+            let is_synced = crate::project_map::is_synced_path(filter, relative);
+            if !is_synced {
+                return false;
+            }
+            let included = filter.should_include_transcript(base_path, path);
             if !included {
                 warn_oversized(path, filter.max_file_size_bytes);
             }
             included
-        })
-        .collect();
+        });
 
     let cache = SummaryCache::load();
     let progress = crate::progress::bar(transcripts.len(), "Reading transcripts");
@@ -71,7 +84,10 @@ pub fn discover_sessions(
         .map(|summary| summary.session)
         .collect();
 
-    Ok(sessions)
+    Ok(DiscoveredSessions {
+        sessions,
+        filtered_out: filtered_out.into_iter().collect(),
+    })
 }
 
 fn warn_oversized(path: &Path, max_file_size_bytes: u64) {
