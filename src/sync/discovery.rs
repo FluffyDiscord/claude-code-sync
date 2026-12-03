@@ -50,6 +50,7 @@ pub fn discover_sessions_and_filtered_out(
         .filter_map(|entry| entry.ok())
         .map(|entry| entry.into_path())
         .filter(|path| path.extension().and_then(|s| s.to_str()) == Some("jsonl"))
+        .filter(|path| !crate::conflict::is_conflict_copy(path))
         .partition(|path| {
             let relative = path.strip_prefix(base_path).unwrap_or(path);
             let is_synced = crate::project_map::is_synced_path(filter, relative);

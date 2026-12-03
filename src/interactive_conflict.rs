@@ -4,7 +4,7 @@ use inquire::{Confirm, Select};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
-use crate::conflict::{Conflict, ConflictResolution};
+use crate::conflict::{conflict_copies_dir, Conflict, ConflictResolution, CONFLICT_SUFFIX_PREFIX};
 use crate::parser::ConversationSession;
 
 #[derive(Debug, Clone)]
@@ -296,8 +296,6 @@ pub fn apply_resolutions(
     Ok(renames)
 }
 
-const CONFLICT_SUFFIX_PREFIX: &str = "conflict-";
-
 pub fn save_new_remote_copy(
     conflict: &Conflict,
     remote_sessions: &[ConversationSession],
@@ -338,13 +336,13 @@ fn find_remote_session<'a>(
 }
 
 fn has_identical_copy(conflict: &Conflict, remote_session: &ConversationSession) -> bool {
-    let Some(project_dir) = conflict.local_file.parent() else {
+    let Ok(copies_dir) = conflict_copies_dir(&conflict.local_file) else {
         return false;
     };
     let Some(local_stem) = conflict.local_file.file_stem().and_then(|s| s.to_str()) else {
         return false;
     };
-    let Ok(entries) = std::fs::read_dir(project_dir) else {
+    let Ok(entries) = std::fs::read_dir(copies_dir) else {
         return false;
     };
 

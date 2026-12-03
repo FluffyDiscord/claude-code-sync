@@ -5,6 +5,33 @@ use std::path::{Path, PathBuf};
 use crate::merge;
 use crate::parser::ConversationSession;
 
+pub const CONFLICT_SUFFIX_PREFIX: &str = "conflict-";
+
+const CONFLICT_COPIES_DIR_NAME: &str = "conflicts";
+
+pub fn is_conflict_copy(path: &Path) -> bool {
+    let copy_marker = format!("-{CONFLICT_SUFFIX_PREFIX}");
+    path.file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| stem.contains(&copy_marker))
+}
+
+pub fn conflict_copies_dir(local_file: &Path) -> Result<PathBuf> {
+    let projects_dir = crate::sync::discovery::claude_projects_dir()?;
+    let transcript_dir = local_file.parent().unwrap_or_else(|| Path::new("."));
+    let project_folder = match transcript_dir.strip_prefix(&projects_dir) {
+        Ok(relative) => relative.to_path_buf(),
+        Err(_) => transcript_dir
+            .file_name()
+            .map(PathBuf::from)
+            .unwrap_or_default(),
+    };
+
+    Ok(crate::config::ConfigManager::config_dir()?
+        .join(CONFLICT_COPIES_DIR_NAME)
+        .join(project_folder))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Conflict {
     pub session_id: String,
@@ -96,10 +123,10 @@ impl Conflict {
             .and_then(|s| s.to_str())
             .unwrap_or("jsonl");
 
-        let parent = self.local_file.parent().unwrap_or_else(|| Path::new("."));
+        let copies_dir = conflict_copies_dir(&self.local_file)?;
 
         let new_name = format!("{local_file_name}-{conflict_suffix}.{local_file_ext}");
-        let renamed_path = parent.join(new_name);
+        let renamed_path = copies_dir.join(new_name);
 
         self.resolution = ConflictResolution::KeepBoth {
             renamed_remote_file: renamed_path.clone(),
