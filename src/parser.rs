@@ -1,8 +1,11 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,6 +41,38 @@ pub struct ConversationEntry {
     pub extra: Value,
 }
 
+#[derive(Debug, Clone)]
+pub struct TranscriptLine {
+    pub entry: ConversationEntry,
+
+    pub raw: String,
+}
+
+impl Deref for TranscriptLine {
+    type Target = ConversationEntry;
+
+    fn deref(&self) -> &ConversationEntry {
+        &self.entry
+    }
+}
+
+pub trait JsonLine {
+    fn json_line(&self) -> Result<Cow<'_, str>>;
+}
+
+impl JsonLine for ConversationEntry {
+    fn json_line(&self) -> Result<Cow<'_, str>> {
+        let json = serde_json::to_string(self).context("Failed to serialize conversation entry")?;
+        Ok(Cow::Owned(json))
+    }
+}
+
+impl JsonLine for TranscriptLine {
+    fn json_line(&self) -> Result<Cow<'_, str>> {
+        Ok(Cow::Borrowed(&self.raw))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConversationSession {
     pub session_id: String,
@@ -61,7 +96,7 @@ impl ConversationSession {
         let mut first_cwd: Option<String> = None;
         let mut hasher = ContentHasher::new();
 
-        let summarized_bytes = for_each_entry(path, |entry| {
+        let summarized_bytes = for_each_entry(path, |entry, _| {
             if entry_session_id.is_none() {
                 if let Some(ref sid) = entry.session_id {
                     entry_session_id = Some(sid.clone());
@@ -119,10 +154,13 @@ impl ConversationSession {
         })
     }
 
-    pub fn load_entries(&self) -> Result<Vec<ConversationEntry>> {
+    pub fn load_entries(&self) -> Result<Vec<TranscriptLine>> {
         let mut entries = Vec::new();
-        for_each_entry(&self.file_path, |entry| {
-            entries.push(entry);
+        for_each_entry(&self.file_path, |entry, raw| {
+            entries.push(TranscriptLine {
+                entry,
+                raw: raw.to_string(),
+            });
             Ok(())
         })?;
         Ok(entries)
@@ -280,8 +318,9 @@ fn hash_entry(entry: &ConversationEntry, hasher: &mut ContentHasher) {
 
 fn for_each_entry<F>(path: &Path, mut visit: F) -> Result<u64>
 where
-    F: FnMut(ConversationEntry) -> Result<()>,
+    F: FnMut(ConversationEntry, &str) -> Result<()>,
 {
+    let mut seen_uuids: HashSet<String> = HashSet::new();
     let file =
         File::open(path).with_context(|| format!("Failed to open file: {}", path.display()))?;
     let mut reader = BufReader::new(file);
@@ -317,32 +356,68 @@ where
             )
         })?;
 
-        visit(entry)?;
+        let is_repeated_uuid = entry
+            .uuid
+            .as_ref()
+            .is_some_and(|uuid| !seen_uuids.insert(uuid.clone()));
+        if !is_repeated_uuid {
+            let raw = line.strip_suffix('\n').unwrap_or(&line);
+            visit(entry, raw)?;
+        }
         parsed_bytes = read_bytes;
     }
 
     Ok(parsed_bytes)
 }
 
-pub fn write_entries_to_file<P: AsRef<Path>>(path: P, entries: &[ConversationEntry]) -> Result<()> {
+pub fn write_entries_to_file<P: AsRef<Path>, L: JsonLine>(path: P, entries: &[L]) -> Result<()> {
     let path = path.as_ref();
 
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create directory: {}", parent.display()))?;
+    let lines = entries
+        .iter()
+        .map(JsonLine::json_line)
+        .collect::<Result<Vec<_>>>()?;
+    if file_holds_lines(path, &lines) {
+        return Ok(());
     }
 
-    let mut file =
-        File::create(path).with_context(|| format!("Failed to create file: {}", path.display()))?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("Failed to create directory: {}", parent.display()))?;
 
-    for entry in entries {
-        let json =
-            serde_json::to_string(entry).context("Failed to serialize conversation entry")?;
-        writeln!(file, "{json}")
-            .with_context(|| format!("Failed to write to file: {}", path.display()))?;
+    let mut content = String::new();
+    for line in &lines {
+        content.push_str(line);
+        content.push('\n');
     }
+
+    let mut staged = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("Failed to create a temp file in {}", parent.display()))?;
+    staged
+        .write_all(content.as_bytes())
+        .with_context(|| format!("Failed to write a temp file for {}", path.display()))?;
+    if let Ok(existing) = std::fs::metadata(path) {
+        std::fs::set_permissions(staged.path(), existing.permissions())?;
+    }
+    staged
+        .persist(path)
+        .with_context(|| format!("Failed to replace {}", path.display()))?;
 
     Ok(())
+}
+
+fn file_holds_lines(path: &Path, lines: &[Cow<'_, str>]) -> bool {
+    let mut held_count = 0;
+    let mut all_match = true;
+    let read = for_each_entry(path, |_, raw| {
+        all_match = all_match && lines.get(held_count).is_some_and(|line| line == raw);
+        held_count += 1;
+        Ok(())
+    });
+    read.is_ok() && all_match && held_count == lines.len()
 }
 
 #[cfg(test)]

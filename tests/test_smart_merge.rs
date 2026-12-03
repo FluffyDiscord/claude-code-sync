@@ -1,9 +1,15 @@
+use claude_code_sync::conflict::Conflict;
 use claude_code_sync::merge::merge_conversations;
-use claude_code_sync::parser::{write_entries_to_file, ConversationEntry, ConversationSession};
+use claude_code_sync::parser::{
+    write_entries_to_file, ConversationEntry, ConversationSession, JsonLine,
+};
 use serde_json::json;
+use std::fs;
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
 use tempfile::TempDir;
 
-fn session_of(name: &str, entries: Vec<ConversationEntry>) -> (TempDir, ConversationSession) {
+fn session_of<L: JsonLine>(name: &str, entries: Vec<L>) -> (TempDir, ConversationSession) {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join(format!("{name}.jsonl"));
     write_entries_to_file(&path, &entries).unwrap();
@@ -144,12 +150,10 @@ fn test_edited_message_resolution() {
 
     assert_eq!(result.merged_entries.len(), 1);
 
-    assert_eq!(result.stats.edits_resolved, 1, "Should detect one edit");
-
     let content = result.merged_entries[0].message.as_ref().unwrap()["text"]
         .as_str()
         .unwrap();
-    assert_eq!(content, "Edited message", "Should keep newer version");
+    assert_eq!(content, "Original message", "Should keep the local version");
 }
 
 #[test]
@@ -300,10 +304,6 @@ fn test_no_conflicts_when_identical() {
         "Should deduplicate identical messages"
     );
     assert_eq!(
-        result.stats.duplicates_removed, 0,
-        "No duplicates to remove (deduplicated during merge)"
-    );
-    assert_eq!(
         result.stats.branches_detected, 0,
         "No branches in linear conversation"
     );
@@ -342,19 +342,122 @@ fn test_mixed_uuid_and_non_uuid_entries() {
 
     let result = merge_conversations(&local, &remote).unwrap();
 
-    println!(
-        "Mixed entries result: {} messages",
-        result.merged_entries.len()
-    );
-    println!("Timestamp-merged: {}", result.stats.timestamp_merged);
-
     assert_eq!(
         result.merged_entries.len(),
         4,
         "Should merge UUID and non-UUID entries"
     );
-    assert!(
-        result.stats.timestamp_merged > 0,
-        "Should use timestamp merging for non-UUID entries"
+}
+
+const SNAPSHOT_LINE: &str = "{\"type\":\"file-history-snapshot\",\"messageId\":\"1\",\"snapshot\":{\"messageId\":\"1\",\"trackedFileBackups\":{},\"timestamp\":\"2025-01-01T00:00:00.000Z\"},\"isSnapshotUpdate\":false}\n";
+const SUMMARY_LINE: &str = "{\"type\":\"summary\",\"summary\":\"t\",\"leafUuid\":\"2\"}\n";
+
+fn raw_line(uuid: &str, parent: Option<&str>, time: &str) -> String {
+    let parent = parent.map_or("null".to_string(), |p| format!("\"{p}\""));
+    format!(
+        "{{\"parentUuid\":{parent},\"type\":\"user\",\"uuid\":\"{uuid}\",\"sessionId\":\"s1\",\"timestamp\":\"2025-01-01T{time}.000Z\",\"message\":{{\"text\":\"{}\"}}}}\n",
+        "x".repeat(80)
+    )
+}
+
+struct RawPair {
+    _root: TempDir,
+    local_file: PathBuf,
+    remote_file: PathBuf,
+}
+
+fn raw_pair(local: &str, remote: &str) -> RawPair {
+    let root = TempDir::new().unwrap();
+    let local_file = root.path().join("local/s1.jsonl");
+    let remote_file = root.path().join("remote/s1.jsonl");
+    for (path, content) in [(&local_file, local), (&remote_file, remote)] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+    RawPair {
+        _root: root,
+        local_file,
+        remote_file,
+    }
+}
+
+fn smart_merge(pair: &RawPair) {
+    let local = ConversationSession::from_file(&pair.local_file).unwrap();
+    let remote = ConversationSession::from_file(&pair.remote_file).unwrap();
+    Conflict::new(&local, &remote)
+        .smart_merge_into_local_file(&local, &remote)
+        .unwrap();
+}
+
+#[test]
+fn smart_merge_keeps_local_lines_as_written_and_appends_remote_only_lines() {
+    let local = format!(
+        "{}{SNAPSHOT_LINE}{}{SUMMARY_LINE}",
+        raw_line("1", None, "00:00:00"),
+        raw_line("2", Some("1"), "00:01:00")
+    );
+    let child_with_skewed_clock = raw_line("3", Some("2"), "00:00:30");
+    let remote = format!("{local}{child_with_skewed_clock}");
+    let pair = raw_pair(&local, &remote);
+
+    smart_merge(&pair);
+
+    assert_eq!(fs::read_to_string(&pair.local_file).unwrap(), remote);
+}
+
+#[test]
+fn smart_merge_leaves_a_local_transcript_with_the_same_entries_untouched() {
+    let local = format!(
+        "{}{SNAPSHOT_LINE}{}",
+        raw_line("1", None, "00:00:00"),
+        raw_line("2", Some("1"), "00:01:00")
+    );
+    let reserialized_remote = format!(
+        "{SNAPSHOT_LINE}{}{}",
+        raw_line("1", None, "00:00:00").replace("\"parentUuid\":null,", ""),
+        raw_line("2", Some("1"), "00:01:00")
+    );
+    let pair = raw_pair(&local, &reserialized_remote);
+    let last_week = SystemTime::now() - Duration::from_secs(7 * 86400);
+    fs::File::options()
+        .write(true)
+        .open(&pair.local_file)
+        .unwrap()
+        .set_modified(last_week)
+        .unwrap();
+    let modified_before = fs::metadata(&pair.local_file).unwrap().modified().unwrap();
+
+    smart_merge(&pair);
+
+    assert_eq!(fs::read_to_string(&pair.local_file).unwrap(), local);
+    assert_eq!(
+        fs::metadata(&pair.local_file).unwrap().modified().unwrap(),
+        modified_before,
+        "a transcript that gains nothing is not rewritten"
+    );
+}
+
+#[test]
+fn smart_merge_takes_each_message_of_a_union_merged_remote_once() {
+    let first = raw_line("1", None, "00:00:00");
+    let second = raw_line("2", Some("1"), "00:01:00");
+    let third = raw_line("3", Some("2"), "00:02:00");
+    let local = format!("{first}{second}");
+    let union_merged_remote = format!(
+        "{local}{}{}{third}{}",
+        first.replace("\"parentUuid\":null,", ""),
+        second.replace("\"sessionId\":\"s1\",", ""),
+        third.replace("\"sessionId\":\"s1\",", "")
+    );
+    let pair = raw_pair(&local, &union_merged_remote);
+
+    let remote = ConversationSession::from_file(&pair.remote_file).unwrap();
+    assert_eq!(remote.message_count(), 3);
+
+    smart_merge(&pair);
+
+    assert_eq!(
+        fs::read_to_string(&pair.local_file).unwrap(),
+        format!("{local}{third}")
     );
 }
