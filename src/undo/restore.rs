@@ -47,35 +47,54 @@ fn resolve_without_creating(path: &Path) -> Result<PathBuf> {
     Ok(resolved)
 }
 
-fn ensure_inside_base(path: &Path, target: &Path, allowed_base: &Path) -> Result<()> {
-    if target.starts_with(allowed_base) {
+fn ensure_inside_allowed_roots(
+    path: &Path,
+    target: &Path,
+    allowed_roots: &[PathBuf],
+) -> Result<()> {
+    if allowed_roots.iter().any(|root| target.starts_with(root)) {
         return Ok(());
     }
+    let listed_roots: Vec<String> = allowed_roots
+        .iter()
+        .map(|root| root.display().to_string())
+        .collect();
     Err(anyhow!(
-        "Security: Path traversal detected. Path {} is outside allowed directory {}",
+        "Security: Path traversal detected. Path {} is outside allowed directories {}",
         path.display(),
-        allowed_base.display()
+        listed_roots.join(", ")
     ))
+}
+
+fn resolve_allowed_roots(allowed_base_dir: Option<&Path>) -> Result<Vec<PathBuf>> {
+    let allowed_base = if let Some(base) = allowed_base_dir {
+        base.canonicalize()
+            .with_context(|| format!("Failed to canonicalize base directory: {}", base.display()))?
+    } else {
+        let home_dir = dirs::home_dir().context("Failed to get home directory")?;
+        home_dir
+            .canonicalize()
+            .context("Failed to canonicalize home directory")?
+    };
+
+    let conflict_copies_root = crate::conflict::conflict_copies_root()
+        .ok()
+        .and_then(|root| resolve_without_creating(&root).ok());
+
+    Ok(std::iter::once(allowed_base)
+        .chain(conflict_copies_root)
+        .collect())
 }
 
 impl Snapshot {
     pub fn restore_with_base(&self, allowed_base_dir: Option<&Path>) -> Result<()> {
-        let allowed_base = if let Some(base) = allowed_base_dir {
-            base.canonicalize().with_context(|| {
-                format!("Failed to canonicalize base directory: {}", base.display())
-            })?
-        } else {
-            let home_dir = dirs::home_dir().context("Failed to get home directory")?;
-            home_dir
-                .canonicalize()
-                .context("Failed to canonicalize home directory")?
-        };
+        let allowed_roots = resolve_allowed_roots(allowed_base_dir)?;
 
         let mut targets: HashMap<&str, PathBuf> = HashMap::new();
         for path_str in self.deleted_files.iter().chain(self.files.keys()) {
             let path = Path::new(path_str);
             let target = resolve_without_creating(path)?;
-            ensure_inside_base(path, &target, &allowed_base)?;
+            ensure_inside_allowed_roots(path, &target, &allowed_roots)?;
             targets.insert(path_str, target);
         }
 
@@ -278,6 +297,56 @@ mod tests {
             created.exists(),
             "a rejected restore must not delete anything first"
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_restore_removes_a_conflict_copy_kept_in_a_config_dir_outside_the_base() {
+        let temp_dir = tempdir().unwrap();
+        let allowed = temp_dir.path().join("home");
+        fs::create_dir_all(&allowed).unwrap();
+        let config_root = temp_dir.path().join("cfg");
+        let config_dir = config_root.join("claude-code-sync");
+        let copies_dir = config_dir.join("conflicts").join("-work-alpha");
+        fs::create_dir_all(&copies_dir).unwrap();
+        let copy = create_test_file(&copies_dir, "s1-conflict-20250101-000000.jsonl", "remote");
+        let config_file = create_test_file(&config_dir, "config.toml", "kept");
+
+        let previous = std::env::var_os("CLAUDE_CODE_SYNC_CONFIG_DIR");
+        std::env::set_var("CLAUDE_CODE_SYNC_CONFIG_DIR", &config_root);
+
+        let mut removes_copy = metadata_only_snapshot(
+            &Uuid::new_v4().to_string(),
+            OperationType::Pull,
+            Duration::ZERO,
+        );
+        removes_copy
+            .deleted_files
+            .push(copy.to_string_lossy().to_string());
+        let removed = removes_copy.restore_with_base(Some(&allowed));
+
+        let mut touches_config = metadata_only_snapshot(
+            &Uuid::new_v4().to_string(),
+            OperationType::Pull,
+            Duration::ZERO,
+        );
+        touches_config
+            .files
+            .insert(config_file.to_string_lossy().to_string(), b"evil".to_vec());
+        let rejected = touches_config.restore_with_base(Some(&allowed));
+
+        match previous {
+            Some(value) => std::env::set_var("CLAUDE_CODE_SYNC_CONFIG_DIR", value),
+            None => std::env::remove_var("CLAUDE_CODE_SYNC_CONFIG_DIR"),
+        }
+
+        removed.unwrap();
+        assert!(!copy.exists());
+        let err = rejected
+            .expect_err("only the conflicts folder of the config dir is allowed")
+            .to_string();
+        assert!(err.contains("Security"), "unexpected error: {err}");
+        assert_eq!(fs::read_to_string(&config_file).unwrap(), "kept");
     }
 
     #[test]
