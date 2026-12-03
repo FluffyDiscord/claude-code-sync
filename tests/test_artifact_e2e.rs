@@ -985,3 +985,74 @@ fn test_rejected_remote_push_fails_the_sync_after_committing_locally() {
         "a push with nothing new still sends the commit the remote rejected"
     );
 }
+
+#[test]
+#[serial]
+fn a_push_that_drops_the_transcript_lfs_rule_commits_the_real_transcript() {
+    let _restore = EnvRestore::capture();
+    let repo = TempDir::new().unwrap();
+    init_git_repo(repo.path());
+    let machine = Machine::new(repo.path());
+    machine.activate();
+    seed_full_claude_home(&machine.claude());
+    push_history(Some("A"), false, None, false, false, VerbosityLevel::Quiet).unwrap();
+
+    let transcript = "projects/-home-user-webapp/aaaa-1111.jsonl";
+    let content = fs::read_to_string(repo.path().join(transcript)).unwrap();
+    git(
+        repo.path(),
+        &[
+            "config",
+            "filter.lfs.clean",
+            "cat >/dev/null; echo lfs-pointer",
+        ],
+    );
+    let attributes = repo.path().join(".gitattributes");
+    let mut rules = fs::read_to_string(&attributes).unwrap();
+    rules.push_str("*.jsonl filter=lfs diff=lfs merge=lfs -text\n");
+    fs::write(&attributes, rules).unwrap();
+    let an_hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    fs::File::options()
+        .write(true)
+        .open(repo.path().join(transcript))
+        .unwrap()
+        .set_modified(an_hour_ago)
+        .unwrap();
+    git(repo.path(), &["add", "--renormalize", "."]);
+    git(repo.path(), &["commit", "-qam", "older version"]);
+    let stored_as_pointer = git(repo.path(), &["show", &format!("HEAD:{transcript}")]);
+    assert_ne!(stored_as_pointer, content);
+
+    push_history(Some("B"), false, None, false, false, VerbosityLevel::Quiet).unwrap();
+
+    let committed = git(repo.path(), &["show", &format!("HEAD:{transcript}")]);
+    assert_eq!(committed, content);
+}
+
+#[test]
+#[serial]
+fn a_push_sets_an_unreadable_history_aside_instead_of_overwriting_it() {
+    let _restore = EnvRestore::capture();
+    let repo = TempDir::new().unwrap();
+    init_git_repo(repo.path());
+    let machine = Machine::new(repo.path());
+    machine.activate();
+    seed_full_claude_home(&machine.claude());
+    let config_dir = machine.config.join("claude-code-sync");
+    fs::write(config_dir.join("operation-history.json"), "not json").unwrap();
+
+    push_history(Some("A"), false, None, false, false, VerbosityLevel::Quiet).unwrap();
+
+    let set_aside: Vec<String> = fs::read_dir(&config_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            let name = path.file_name().unwrap().to_string_lossy();
+            name.starts_with("operation-history.json.corrupt-")
+        })
+        .map(|path| fs::read_to_string(path).unwrap())
+        .collect();
+    assert_eq!(set_aside, vec!["not json".to_string()]);
+    let history = OperationHistory::load().unwrap();
+    assert_eq!(history.len(), 1, "the push starts a new history");
+}

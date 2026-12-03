@@ -69,12 +69,28 @@ fn compute_relative_path(
     Some(full_relative.to_path_buf())
 }
 
-fn is_later(candidate: Option<&str>, reference: Option<&str>) -> bool {
-    let parse = |timestamp: Option<&str>| timestamp.and_then(crate::datetime::parse_rfc3339);
-    match (parse(candidate), parse(reference)) {
-        (Some(candidate), Some(reference)) => candidate > reference,
-        _ => false,
+fn has_lines_the_repo_copy_lacks(
+    session: &crate::parser::ConversationSession,
+    repo_copy: &crate::parser::ConversationSession,
+) -> Result<bool> {
+    let local_lines = session.load_entries()?;
+    let repo_lines = repo_copy.load_entries()?;
+    let local_only = crate::merge::lines_to_append(&repo_lines, &local_lines)?;
+    Ok(!local_only.is_empty())
+}
+
+pub fn push_session(session: &crate::parser::ConversationSession, dest_path: &Path) -> Result<()> {
+    if !dest_path.exists() {
+        return session.copy_to(dest_path);
     }
+    let local_lines = session.load_entries()?;
+    let repo_copy = crate::parser::ConversationSession::from_file(dest_path)?;
+    let repo_lines = repo_copy.load_entries()?;
+    let repo_only = crate::merge::lines_to_append(&local_lines, &repo_lines)?;
+    if repo_only.is_empty() {
+        return session.copy_to(dest_path);
+    }
+    crate::parser::write_entries_to_file(dest_path, &local_lines)
 }
 
 pub fn needs_copy(entry: &PlannedSessionPush, dest_path: &Path) -> bool {
@@ -129,9 +145,9 @@ pub fn plan_push(
         let dest_path = projects_dir.join(&relative_path);
         let operation = if let Some(existing) = existing_map.get(&dest_path) {
             let is_identical = existing.content_hash() == session.content_hash();
-            let repo_copy_is_later =
-                is_later(existing.latest_timestamp(), session.latest_timestamp());
-            if is_identical || repo_copy_is_later {
+            let repo_copy_holds_every_line =
+                is_identical || !has_lines_the_repo_copy_lacks(session, existing)?;
+            if repo_copy_holds_every_line {
                 plan.unchanged += 1;
                 SyncOperation::Unchanged
             } else {
@@ -392,7 +408,7 @@ pub fn push_history_with_confirmation(
             .context("Failed to set up Git LFS")?;
     }
 
-    git::attributes::ensure_sync_attributes(&state.sync_repo_path)?;
+    let attributes_changed = git::attributes::ensure_sync_attributes(&state.sync_repo_path)?;
 
     fs::create_dir_all(&projects_dir)?;
     let moved = crate::project_map::move_into_mapped_ids(&filter, &projects_dir)?;
@@ -412,7 +428,7 @@ pub fn push_history_with_confirmation(
         let dest_path = projects_dir.join(&entry.relative_path);
 
         if needs_copy(entry, &dest_path) {
-            session.copy_to(&dest_path)?;
+            push_session(session, &dest_path)?;
         }
 
         let relative_path_str = entry.relative_path.to_string_lossy().to_string();
@@ -446,7 +462,11 @@ pub fn push_history_with_confirmation(
     }
 
     crate::progress::while_spinning(format!("{} changes...", "Staging".cyan()), || {
-        repo.stage_all()
+        repo.stage_all()?;
+        if attributes_changed {
+            repo.stage_renormalized()?;
+        }
+        anyhow::Ok(())
     })?;
 
     let has_changes = repo.has_changes()?;
@@ -487,18 +507,18 @@ pub fn push_history_with_confirmation(
         operation_record.commit_hash = commit_before_push;
         operation_record.artifact_counts = artifact_report.counts.clone();
 
-        let mut history = match OperationHistory::load() {
-            Ok(h) => h,
-            Err(e) => {
-                log::warn!("Failed to load operation history: {}", e);
-                log::info!("Creating new history...");
-                OperationHistory::default()
+        match OperationHistory::load_for_update() {
+            Ok(mut history) => {
+                if let Err(e) = history.add_operation(operation_record) {
+                    log::warn!("Failed to save operation to history: {}", e);
+                    log::info!("Push completed successfully, but history was not updated.");
+                }
             }
-        };
-
-        if let Err(e) = history.add_operation(operation_record) {
-            log::warn!("Failed to save operation to history: {}", e);
-            log::info!("Push completed successfully, but history was not updated.");
+            Err(e) => {
+                log::warn!(
+                    "Failed to load operation history, so this push was not recorded: {e:#}"
+                );
+            }
         }
     } else {
         println!("  {} No changes to commit", "Note:".yellow());
