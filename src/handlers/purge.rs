@@ -110,7 +110,7 @@ fn describe(plan: &PurgePlan) {
     }
     if plan.unsynced > 0 {
         println!(
-            "  {} {} old sessions stay: the sync repository's last commit lacks some of their entries",
+            "  {} {} old sessions stay: the sync repository's last commit lacks some of their entries or files",
             "•".dimmed(),
             plan.unsynced
         );

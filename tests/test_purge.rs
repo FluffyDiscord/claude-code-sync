@@ -167,10 +167,13 @@ fn everything_claude_code_keeps_beside_a_transcript_goes_with_it() {
     fs::write(project.join("old-session.jsonl.superseded-123"), "{}\n").unwrap();
     let stored_project = machines.stored().join(PROJECT);
     fs::create_dir_all(stored_project.join("old-session/subagents")).unwrap();
+    fs::create_dir_all(stored_project.join("old-session/tool-results")).unwrap();
     for pushed in [
         "old-session.jsonl",
         "old-session/subagents/sub.jsonl",
+        "old-session/tool-results/out.txt",
         "old-session.orphaned-123-a.jsonl",
+        "old-session.jsonl.superseded-123",
     ] {
         fs::copy(project.join(pushed), stored_project.join(pushed)).unwrap();
     }
@@ -245,14 +248,116 @@ fn an_unreadable_copy_keeps_the_whole_session() {
 #[test]
 fn a_sessions_companion_files_go_with_it() {
     let machines = Machines::new();
-    let (old, _) = machines.pushed("old-session", 400);
+    let (old, stored) = machines.pushed("old-session", 400);
     let stopoffset = old.parent().unwrap().join("old-session.jsonl.stopoffset");
     fs::write(&stopoffset, "42").unwrap();
+    fs::write(
+        stored
+            .parent()
+            .unwrap()
+            .join("old-session.jsonl.stopoffset"),
+        "42",
+    )
+    .unwrap();
+    machines.commit();
 
     machines.purge(DEFAULT_RETENTION_DAYS);
 
     assert!(!old.exists());
     assert!(!stopoffset.exists());
+}
+
+#[test]
+fn a_file_beside_a_transcript_that_no_commit_holds_keeps_the_whole_session() {
+    for committed_copy in [None, Some("41")] {
+        let machines = Machines::new();
+        let (old, stored) = machines.pushed("old-session", 400);
+        let session_dir = old.parent().unwrap().join("old-session");
+        fs::create_dir_all(session_dir.join("tool-results")).unwrap();
+        let attachment = session_dir.join("tool-results/out.txt");
+        fs::write(&attachment, "42").unwrap();
+        if let Some(committed) = committed_copy {
+            let stored_attachment = stored
+                .parent()
+                .unwrap()
+                .join("old-session/tool-results/out.txt");
+            fs::create_dir_all(stored_attachment.parent().unwrap()).unwrap();
+            fs::write(&stored_attachment, committed).unwrap();
+            machines.commit();
+        }
+
+        let plan = machines.plan(DEFAULT_RETENTION_DAYS);
+        purge::apply(&plan).unwrap();
+
+        assert!(plan.is_empty(), "committed copy {committed_copy:?}");
+        assert_eq!(plan.unsynced, 1, "committed copy {committed_copy:?}");
+        assert!(old.is_file(), "committed copy {committed_copy:?}");
+        assert!(attachment.is_file(), "committed copy {committed_copy:?}");
+    }
+}
+
+fn git(directory: &Path, arguments: &[&str]) {
+    let status = std::process::Command::new("git")
+        .args(arguments)
+        .current_dir(directory)
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {arguments:?}");
+}
+
+#[test]
+fn a_partial_clone_reads_the_committed_copies_it_never_downloaded() {
+    let machines = Machines::new();
+    let (local, stored) = machines.pushed("old-session", 400);
+    let attachment = local.parent().unwrap().join("old-session/out.txt");
+    fs::create_dir_all(attachment.parent().unwrap()).unwrap();
+    fs::write(&attachment, "output").unwrap();
+    fs::create_dir_all(stored.parent().unwrap().join("old-session")).unwrap();
+    fs::write(
+        stored.parent().unwrap().join("old-session/out.txt"),
+        "output",
+    )
+    .unwrap();
+    transcript(&machines.stored(), "-home-user-other", "elsewhere", 3);
+    machines.commit();
+    git(
+        machines.repo.path(),
+        &["config", "uploadpack.allowFilter", "true"],
+    );
+    let clone_root = TempDir::new().unwrap();
+    let origin_url = format!("file://{}", machines.repo.path().display());
+    git(
+        clone_root.path(),
+        &[
+            "clone",
+            "-q",
+            "--filter=blob:none",
+            "--sparse",
+            &origin_url,
+            "clone",
+        ],
+    );
+    let clone = clone_root.path().join("clone");
+    git(
+        &clone,
+        &[
+            "sparse-checkout",
+            "set",
+            "--cone",
+            "projects/-home-user-other",
+        ],
+    );
+    assert!(!clone.join("projects").join(PROJECT).exists());
+
+    let plan = purge::plan(
+        machines.local(),
+        &clone.join("projects"),
+        DEFAULT_RETENTION_DAYS,
+    )
+    .unwrap();
+
+    assert_eq!(plan.unsynced, 0);
+    assert_eq!(plan.targets.len(), 1);
 }
 
 #[test]
