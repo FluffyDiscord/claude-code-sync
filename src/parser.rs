@@ -401,13 +401,32 @@ impl std::fmt::Display for TranscriptBusy {
 
 impl std::error::Error for TranscriptBusy {}
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HalfWrittenLastLine {
+    WaitForIt,
+    Drop,
+}
+
 pub fn write_entries_to_file<P: AsRef<Path>, L: JsonLine>(path: P, entries: &[L]) -> Result<()> {
-    write_entries_with(path.as_ref(), entries, || {})
+    write_entries_with(
+        path.as_ref(),
+        entries,
+        HalfWrittenLastLine::WaitForIt,
+        || {},
+    )
+}
+
+pub fn write_entries_dropping_half_written_line<P: AsRef<Path>, L: JsonLine>(
+    path: P,
+    entries: &[L],
+) -> Result<()> {
+    write_entries_with(path.as_ref(), entries, HalfWrittenLastLine::Drop, || {})
 }
 
 fn write_entries_with<L: JsonLine>(
     path: &Path,
     entries: &[L],
+    half_written_last_line: HalfWrittenLastLine,
     mut before_replace: impl FnMut(),
 ) -> Result<()> {
     let parent = path
@@ -425,12 +444,22 @@ fn write_entries_with<L: JsonLine>(
         ends_in_line_being_written = content[parsed_len..]
             .iter()
             .any(|byte| !byte.is_ascii_whitespace());
-        if ends_in_line_being_written {
+        let waits_for_the_line =
+            ends_in_line_being_written && half_written_last_line == HalfWrittenLastLine::WaitForIt;
+        if waits_for_the_line {
             std::thread::sleep(WAIT_FOR_LINE_BEING_WRITTEN);
             continue;
         }
+        let dropped = if ends_in_line_being_written {
+            log::warn!("Dropping the half-written last line of {}", path.display());
+            content.split_off(parsed_len)
+        } else {
+            Vec::new()
+        };
+        let kept_len = content.len();
         let appended = crate::merge::lines_to_append(&held_lines, entries)?;
-        if appended.is_empty() {
+        let nothing_to_write = appended.is_empty() && dropped.is_empty();
+        if nothing_to_write {
             return Ok(());
         }
 
@@ -454,7 +483,10 @@ fn write_entries_with<L: JsonLine>(
 
         before_replace();
         let current = read_if_present(path)?;
-        if current[..] == content[..held_len] {
+        let is_unchanged = current.len() == held_len
+            && current[..kept_len] == content[..kept_len]
+            && current[kept_len..] == dropped[..];
+        if is_unchanged {
             staged
                 .persist(path)
                 .with_context(|| format!("Failed to replace {}", path.display()))?;
@@ -890,7 +922,7 @@ mod tests {
         let merged = lines_of(&format!("{held}{}", user_line("3")));
 
         let mut attempts = 0;
-        write_entries_with(&path, &merged, || {
+        write_entries_with(&path, &merged, HalfWrittenLastLine::WaitForIt, || {
             attempts += 1;
             if attempts == 1 {
                 append_to(&path, &user_line("4"));
@@ -914,7 +946,7 @@ mod tests {
 
         let mut appended = String::new();
         let mut attempts = 0;
-        let result = write_entries_with(&path, &merged, || {
+        let result = write_entries_with(&path, &merged, HalfWrittenLastLine::WaitForIt, || {
             attempts += 1;
             let line = user_line(&format!("live-{attempts}"));
             append_to(&path, &line);

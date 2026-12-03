@@ -102,11 +102,7 @@ pub fn push_session(session: &crate::parser::ConversationSession, dest_path: &Pa
     if repo_only.is_empty() {
         return session.copy_to(dest_path);
     }
-    let written = crate::parser::write_entries_to_file(dest_path, &local_lines);
-    match written {
-        Err(error) if error.is::<crate::parser::TranscriptBusy>() => Ok(()),
-        other => other,
-    }
+    crate::parser::write_entries_dropping_half_written_line(dest_path, &local_lines)
 }
 
 pub fn needs_copy(entry: &PlannedSessionPush, dest_path: &Path) -> bool {
