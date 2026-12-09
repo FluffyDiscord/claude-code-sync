@@ -42,8 +42,19 @@ pub fn discover_sessions_and_filtered_out(
     base_path: &Path,
     filter: &FilterConfig,
 ) -> Result<DiscoveredSessions> {
+    let (transcripts, filtered_out) = find_transcripts(base_path, filter);
+    Ok(DiscoveredSessions {
+        sessions: summarize_transcripts(&transcripts),
+        filtered_out: filtered_out.into_iter().collect(),
+    })
+}
+
+pub(crate) fn find_transcripts(
+    base_path: &Path,
+    filter: &FilterConfig,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut local_folder_names = crate::filter::LocalFolderNames::new();
-    let (transcripts, filtered_out): (Vec<PathBuf>, Vec<PathBuf>) = WalkDir::new(base_path)
+    WalkDir::new(base_path)
         .follow_links(false)
         .into_iter()
         .filter_map(|entry| entry.ok())
@@ -62,8 +73,10 @@ pub fn discover_sessions_and_filtered_out(
                 warn_oversized(path, filter.max_file_size_bytes);
             }
             included
-        });
+        })
+}
 
+pub(crate) fn summarize_transcripts(transcripts: &[PathBuf]) -> Vec<ConversationSession> {
     let cache = SummaryCache::load();
     let progress = crate::progress::bar(transcripts.len(), "Reading transcripts");
     let summaries: Vec<CachedSummary> = transcripts
@@ -78,17 +91,12 @@ pub fn discover_sessions_and_filtered_out(
         })
         .collect();
 
-    cache.save(base_path, &summaries);
+    cache.save(&summaries);
 
-    let sessions = summaries
+    summaries
         .into_iter()
         .map(|summary| summary.session)
-        .collect();
-
-    Ok(DiscoveredSessions {
-        sessions,
-        filtered_out: filtered_out.into_iter().collect(),
-    })
+        .collect()
 }
 
 fn warn_oversized(path: &Path, max_file_size_bytes: u64) {

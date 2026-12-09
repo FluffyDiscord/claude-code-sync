@@ -69,11 +69,8 @@ impl SummaryCache {
         })
     }
 
-    pub(crate) fn save(mut self, base_path: &Path, summaries: &[CachedSummary]) {
-        self.entries.retain(|path, _| {
-            let rewalked = path.starts_with(base_path);
-            !rewalked && path.exists()
-        });
+    pub(crate) fn save(mut self, summaries: &[CachedSummary]) {
+        self.entries.retain(|path, _| path.exists());
 
         for summary in summaries {
             let path = &summary.session.file_path;

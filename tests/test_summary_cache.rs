@@ -3,6 +3,7 @@ mod common;
 use std::fs;
 use std::path::Path;
 
+use claude_code_sync::filter::FilterConfig;
 use claude_code_sync::parser::ConversationSession;
 use claude_code_sync::sync::discovery::discover_sessions;
 use common::ConfigEnv;
@@ -46,4 +47,31 @@ fn an_unchanged_transcript_is_not_read_again_and_a_changed_one_is() {
 
     let changed = summarize_only_transcript(projects_dir.path());
     assert_eq!(changed.message_count(), first.message_count() + 1);
+}
+
+#[test]
+#[serial]
+fn transcripts_a_narrower_discovery_skips_stay_cached() {
+    let _env = ConfigEnv::new();
+    let projects_dir = TempDir::new().unwrap();
+    let project_dir = projects_dir.path().join("-home-user-unmapped");
+    fs::create_dir(&project_dir).unwrap();
+    let transcript = project_dir.join("session.jsonl");
+    fs::write(&transcript, format!("{FIRST_LINE}\n")).unwrap();
+
+    let first = summarize_only_transcript(projects_dir.path());
+
+    let only_mapped_projects = FilterConfig::default();
+    let narrower = discover_sessions(projects_dir.path(), &only_mapped_projects).unwrap();
+    assert!(narrower.is_empty());
+
+    let modified = fs::metadata(&transcript).unwrap().modified().unwrap();
+    let same_length_line = FIRST_LINE.replace("hello", "HELLO");
+    fs::write(&transcript, format!("{same_length_line}\n")).unwrap();
+    let file = fs::File::options().write(true).open(&transcript).unwrap();
+    file.set_modified(modified).unwrap();
+    drop(file);
+
+    let cached = summarize_only_transcript(projects_dir.path());
+    assert_eq!(cached.content_hash(), first.content_hash());
 }

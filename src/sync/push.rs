@@ -15,6 +15,7 @@ use crate::interactive_conflict;
 
 use super::discovery::{
     claude_home_dir, claude_projects_dir, discover_sessions, find_colliding_projects,
+    find_transcripts, summarize_transcripts,
 };
 use super::state::SyncState;
 use super::MAX_CONVERSATIONS_TO_DISPLAY;
@@ -433,13 +434,10 @@ pub fn push_history_with_confirmation(
     println!("  {} conversation sessions...", "Discovering".cyan());
     let home = dirs::home_dir().context("Failed to get home directory")?;
     let encoded_home = crate::project_map::encode_project_path(&home);
-    let mut sessions = discover_sessions(&claude_dir, &every_transcript)?;
+    let (mut transcripts, _) = find_transcripts(&claude_dir, &every_transcript);
     let mut other_machines_folders = std::collections::BTreeSet::new();
-    sessions.retain(|session| {
-        let relative = session
-            .file_path
-            .strip_prefix(&claude_dir)
-            .unwrap_or(&session.file_path);
+    transcripts.retain(|transcript| {
+        let relative = transcript.strip_prefix(&claude_dir).unwrap_or(transcript);
         let Some((encoded_dir, _)) = crate::project_map::split_project_path(relative) else {
             return true;
         };
@@ -450,6 +448,7 @@ pub fn push_history_with_confirmation(
         }
         is_pushed
     });
+    let sessions = summarize_transcripts(&transcripts);
     println!("  {} {} sessions", "Found".green(), sessions.len());
     if !other_machines_folders.is_empty() {
         println!(

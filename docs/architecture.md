@@ -124,7 +124,7 @@ Steps 8–11 run as one write phase. When it fails, step 12 still runs before th
 
 1. Refuse to run while a `MERGE_HEAD` left by an interrupted pull exists. The error says to run `pull` first. `stage_all` refuses the same way.
 2. Set the sparse checkout, then resolve the branch (see [Sync flow](#sync-flow)).
-3. Discover every local transcript, ignoring `mapped_projects_only` but applying the other filters. Drop folders named after another machine's home (see [What each side syncs](#what-each-side-syncs)).
+3. Discover every local transcript, ignoring `mapped_projects_only` but applying the other filters. Drop folders named after another machine's home before reading their transcripts (see [What each side syncs](#what-each-side-syncs)).
 4. With `use_project_name_only`, warn about local folders that share a project name; their sessions land in one repo folder.
 5. Plan which transcripts to copy. A transcript with no `cwd` can't get a project name under `use_project_name_only`; it's skipped and counted as `Skipped (no cwd)`.
 6. With `--interactive` in a terminal, print the pending moves into mapped ids, the transcript plan and the artifact preview, then ask `Push?`. Answering no stops here, before anything is written to the repo or the tracked record.
@@ -878,7 +878,7 @@ Discovery and purge summarize transcripts in parallel with rayon (`src/sync/summ
 - `session-summaries.json` caches summaries by path.
 - An entry is reused while the file's length and mtime match.
 - The whole cache is dropped when the hash of `src/parser.rs`'s source, compiled into the binary, changes.
-- Only discovery writes the cache; purge reads it. A write replaces the entries under the walked folder, drops entries whose file is gone, and skips non-UTF-8 paths.
+- Only discovery writes the cache; purge reads it. Each write adds or replaces the summaries it read and skips non-UTF-8 paths. Entries stay while their file exists, so pull's narrower walk keeps push's entries.
 
 ### Logging
 
