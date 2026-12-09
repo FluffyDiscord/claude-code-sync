@@ -25,14 +25,14 @@ build() { # <rust target> [extra RUSTFLAGS]
     echo built
 }
 
-build x86_64-unknown-linux-musl
+build x86_64-unknown-linux-gnu
 build x86_64-pc-windows-gnu "-L $(windows_import_libs)"
 build aarch64-apple-darwin
 build x86_64-apple-darwin
 
 out="$repo/dist"
 mkdir -p "$out"
-cp target/x86_64-unknown-linux-musl/dist/claude-code-sync "$out/claude-code-sync-linux-x64"
+cp target/x86_64-unknown-linux-gnu/dist/claude-code-sync "$out/claude-code-sync-linux-x64"
 cp target/x86_64-pc-windows-gnu/dist/claude-code-sync.exe "$out/claude-code-sync.exe"
 
 # Not `lipo`: it doesn't exist on Linux hosts.

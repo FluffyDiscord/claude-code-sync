@@ -19,19 +19,13 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 const SKIP_UPDATE_ENV: &str = "CLAUDE_CODE_SYNC_NO_UPDATE";
 
 fn release_asset() -> Option<&'static str> {
-    let asset = match (
-        std::env::consts::OS,
-        std::env::consts::ARCH,
-        cfg!(target_env = "musl"),
-    ) {
-        ("linux", "x86_64", false) => "claude-code-sync-linux-x86_64.tar.gz",
-        ("linux", "x86_64", true) => "claude-code-sync-linux-x86_64-musl.tar.gz",
-        ("linux", "aarch64", false) => "claude-code-sync-linux-aarch64.tar.gz",
-        ("linux", "aarch64", true) => "claude-code-sync-linux-aarch64-musl.tar.gz",
-        ("macos", "x86_64", _) => "claude-code-sync-macos-x86_64.tar.gz",
-        ("macos", "aarch64", _) => "claude-code-sync-macos-aarch64.tar.gz",
-        ("windows", "x86_64", _) => "claude-code-sync-windows-x86_64.exe.zip",
-        ("windows", "aarch64", _) => "claude-code-sync-windows-aarch64.exe.zip",
+    let asset = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => "claude-code-sync-linux-x86_64.tar.gz",
+        ("linux", "aarch64") => "claude-code-sync-linux-aarch64.tar.gz",
+        ("macos", "x86_64") => "claude-code-sync-macos-x86_64.tar.gz",
+        ("macos", "aarch64") => "claude-code-sync-macos-aarch64.tar.gz",
+        ("windows", "x86_64") => "claude-code-sync-windows-x86_64.exe.zip",
+        ("windows", "aarch64") => "claude-code-sync-windows-aarch64.exe.zip",
         _ => return None,
     };
     Some(asset)

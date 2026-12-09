@@ -808,8 +808,7 @@ The assets come from `.github/workflows/build.yml`, which `release.yml` calls fo
 
 | OS | Arch | Asset |
 |---|---|---|
-| Linux (glibc) | x86_64, aarch64 | `claude-code-sync-linux-<arch>.tar.gz` |
-| Linux (musl) | x86_64, aarch64 | `claude-code-sync-linux-<arch>-musl.tar.gz` |
+| Linux (glibc 2.28+, built with cargo-zigbuild) | x86_64, aarch64 | `claude-code-sync-linux-<arch>.tar.gz` |
 | macOS | x86_64, aarch64 | `claude-code-sync-macos-<arch>.tar.gz` |
 | Windows | x86_64, aarch64 | `claude-code-sync-windows-<arch>.exe.zip` |
 

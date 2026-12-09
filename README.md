@@ -26,7 +26,7 @@ Download the build for your platform. Linux x86_64:
 
 ```bash
 mkdir -p ~/.local/bin
-curl -fsSL https://github.com/FluffyDiscord/claude-code-sync/releases/latest/download/claude-code-sync-linux-x86_64-musl.tar.gz \
+curl -fsSL https://github.com/FluffyDiscord/claude-code-sync/releases/latest/download/claude-code-sync-linux-x86_64.tar.gz \
   | tar -xz -C ~/.local/bin
 ```
 
@@ -36,16 +36,14 @@ Every [release](https://github.com/FluffyDiscord/claude-code-sync/releases) has 
 
 | Platform | Asset |
 |---|---|
-| Linux x86_64, static | `claude-code-sync-linux-x86_64-musl.tar.gz` |
-| Linux x86_64, glibc | `claude-code-sync-linux-x86_64.tar.gz` |
-| Linux ARM64, static | `claude-code-sync-linux-aarch64-musl.tar.gz` |
-| Linux ARM64, glibc | `claude-code-sync-linux-aarch64.tar.gz` |
+| Linux x86_64 | `claude-code-sync-linux-x86_64.tar.gz` |
+| Linux ARM64 | `claude-code-sync-linux-aarch64.tar.gz` |
 | macOS Apple Silicon | `claude-code-sync-macos-aarch64.tar.gz` |
 | macOS Intel | `claude-code-sync-macos-x86_64.tar.gz` |
 | Windows x86_64 | `claude-code-sync-windows-x86_64.exe.zip` |
 | Windows ARM64 | `claude-code-sync-windows-aarch64.exe.zip` |
 
-The static musl builds have no dependencies and run on any distro, Alpine and NixOS included.
+The Linux builds need glibc 2.28 or newer. On Alpine or NixOS, use [Cargo](#cargo).
 
 You also need `git` on your `PATH`. Git LFS is optional; see [Git LFS](#git-lfs).
 
