@@ -27,7 +27,10 @@ pub type ConflictResolver<'a> = &'a dyn Fn(&ConflictedFile) -> Result<ConflictCh
 
 pub(crate) fn build_git_command() -> Command {
     let mut command = Command::new("git");
-    command.env("GIT_OPTIONAL_LOCKS", "0");
+    let runs_alone = crate::run_lock::is_held();
+    if !runs_alone {
+        command.env("GIT_OPTIONAL_LOCKS", "0");
+    }
     command
 }
 

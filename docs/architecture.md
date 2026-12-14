@@ -16,7 +16,7 @@ How `claude-code-sync` moves Claude Code history and settings through a git repo
 
 ## Module map
 
-Every git call shells out to the `git` CLI, so hooks, LFS and credential helpers work as they do for the user. **Start new git calls with `git::build_git_command()`.** It sets `GIT_OPTIONAL_LOCKS=0`, so a `git status` never takes the index lock a concurrent push needs.
+Every git call shells out to the `git` CLI, so hooks, LFS and credential helpers work as they do for the user. **Start new git calls with `git::build_git_command()`.** In runs without the run lock (`status`, `report`, previews and dry runs) it sets `GIT_OPTIONAL_LOCKS=0`, so their `git status` never takes the index lock a concurrent sync needs. Runs that hold the run lock leave optional locks on: `git status` then saves the stat data of the files it re-hashed, so a sync hashes files it didn't change only once, not on every `git status`.
 
 | Path | Holds |
 |---|---|

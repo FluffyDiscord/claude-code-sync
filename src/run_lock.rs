@@ -94,6 +94,10 @@ fn find_folder_unseen_by_git(repo: &Path) -> Option<PathBuf> {
     }
 }
 
+pub fn is_held() -> bool {
+    HELD_RUN_LOCK.get().is_some()
+}
+
 pub fn release_before_restart() {
     if let Some(lock_file) = HELD_RUN_LOCK.get() {
         lock_file.unlock().ok();
